@@ -46,7 +46,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -70,7 +70,10 @@ import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.lifecycle.compose.rememberLifecycleOwner
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import com.ramcosta.composedestinations.annotation.Destination
 import com.ramcosta.composedestinations.annotation.RootGraph
 import com.ramcosta.composedestinations.generated.destinations.AppearanceScreenDestination
@@ -104,6 +107,8 @@ import kotlinx.coroutines.launch
 @Destination<RootGraph>
 @Composable
 fun SettingsScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelGlobal) {
+    val preview = frb.axeron.manager.ui.navigation.LocalTabPreview.current
+    val openSetting = frb.axeron.manager.ui.navigation.LocalSettingsOpen.current
     val activateViewModel = viewModelGlobal.activateViewModel
     val settings = viewModelGlobal.settingsViewModel
 //    val privilegeViewModel = viewModelGlobal.privilegeViewModel
@@ -149,7 +154,8 @@ fun SettingsScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelG
         }
     ) { paddingValues ->
 
-        val axeronRunning = activateViewModel.axeronInfo.isRunning()
+        val axeronRunning = activateViewModel.activateStatus is
+            frb.axeron.manager.ui.viewmodel.ActivateViewModel.ActivateStatus.Running
 
         Column(
             modifier = Modifier
@@ -164,16 +170,11 @@ fun SettingsScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelG
             // no modifier, so it sits in a Box (one child: the layout does not change);
             // AnimatedVisibility takes riseIn as its own modifier.
             AnimatedVisibility(visible = axeronRunning, modifier = Modifier.riseIn(0)) {
-                val lifecycleOwner = rememberLifecycleOwner()
-                DisposableEffect(Unit) {
-                    val observer = object : androidx.lifecycle.DefaultLifecycleObserver {
-                        override fun onResume(owner: androidx.lifecycle.LifecycleOwner) {
-                            activateViewModel.checkShizukuIntercept()
-                        }
-                    }
-                    lifecycleOwner.lifecycle.addObserver(observer)
-                    onDispose {
-                        lifecycleOwner.lifecycle.removeObserver(observer)
+                val owner = LocalLifecycleOwner.current
+                if (!preview) LaunchedEffect(owner) {
+                    owner.lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+                        delay(120)
+                        activateViewModel.checkShizukuIntercept()
                     }
                 }
                 SettingsItem(
@@ -368,7 +369,7 @@ fun SettingsScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelG
                         iconVector = Icons.Filled.Edit,
                         label = stringResource(R.string.settings_editor),
                         onClick = {
-                            navigator.navigateOnce(SettingsEditorScreenDestination)
+                            openSetting(SettingsEditorScreenDestination)
                         }
                     )
                 }
@@ -380,7 +381,7 @@ fun SettingsScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelG
                         iconVector = Icons.Filled.Memory,
                         label = stringResource(R.string.process_manager),
                         onClick = {
-                            navigator.navigateOnce(ProcessManagerScreenDestination)
+                            openSetting(ProcessManagerScreenDestination)
                         }
                     )
                 }
@@ -390,7 +391,7 @@ fun SettingsScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelG
                     iconVector = Icons.Filled.Palette,
                     label = stringResource(R.string.appearance),
                     onClick = {
-                        navigator.navigateOnce(AppearanceScreenDestination)
+                        openSetting(AppearanceScreenDestination)
                     }
                 )
 
@@ -399,7 +400,7 @@ fun SettingsScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelG
                     iconVector = Icons.Filled.BugReport,
                     label = stringResource(R.string.developer),
                     onClick = {
-                        navigator.navigateOnce(DeveloperScreenDestination)
+                        openSetting(DeveloperScreenDestination)
                     }
                 )
 

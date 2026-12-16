@@ -26,12 +26,13 @@ import androidx.core.net.toUri
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.lifecycle.lifecycleScope
-import frb.axeron.api.Axeron
+import frb.axeron.manager.ui.util.PluginFiles
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import frb.axeron.api.core.AxeronSettings
 import frb.axeron.manager.ui.viewmodel.AppsViewModel
 import frb.axeron.manager.ui.webui.interfaces.AxWebInterface
 import frb.axeron.manager.ui.webui.interfaces.KsuWebInterface
-import frb.axeron.server.PluginInfo
 import frb.axeron.server.util.AxWebLoader
 import frb.axeron.shared.AxeronApiConstant
 import frb.axeron.shared.PathHelper
@@ -48,7 +49,7 @@ import java.util.Locale
 class WebUIActivity : ComponentActivity() {
     private lateinit var webView: WebView
     private lateinit var insets: Insets
-    private lateinit var plugin: PluginInfo
+    private lateinit var plugin: PluginFiles.Header
 
     private lateinit var fileChooserLauncher: ActivityResultLauncher<Intent>
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
@@ -96,8 +97,10 @@ class WebUIActivity : ComponentActivity() {
             registerForActivityResult(ActivityResultContracts.StartActivityForResult()) { result ->
                 if (result.resultCode == RESULT_OK) {
                     result.data?.data?.let { uri ->
-                        contentResolver.openOutputStream(uri)?.use { out ->
-                            pendingDownloadData?.let { out.write(it) }
+                        val bytes = pendingDownloadData
+                        if (bytes != null) lifecycleScope.launch(Dispatchers.IO) {
+                            runCatching { contentResolver.openOutputStream(uri)?.use { it.write(bytes) } }
+                                .onFailure { android.util.Log.w("WebUI", "Download failed", it) }
                         }
                     }
                 }
@@ -116,7 +119,11 @@ class WebUIActivity : ComponentActivity() {
             finishAndRemoveTask()
             return
         }
-        plugin = Axeron.getPluginById(pluginId) ?: run {
+        val header = withContext(Dispatchers.IO) {
+            runCatching { PluginFiles.header(pluginId) }.getOrNull()
+        }
+        if (isFinishing || isDestroyed) return
+        plugin = header ?: run {
             Toast.makeText(this, "Plugin not found", Toast.LENGTH_SHORT).show()
             finishAndRemoveTask()
             return
@@ -137,11 +144,11 @@ class WebUIActivity : ComponentActivity() {
         }
 
         val taskDescription = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            ActivityManager.TaskDescription.Builder().setLabel("AxWebUI | ${plugin.prop.name}")
+            ActivityManager.TaskDescription.Builder().setLabel("AxWebUI | ${plugin.name}")
                 .build()
         } else {
             @Suppress("DEPRECATION")
-            ActivityManager.TaskDescription("AxWebUI | ${plugin.prop.name}")
+            ActivityManager.TaskDescription("AxWebUI | ${plugin.name}")
         }
         setTaskDescription(taskDescription)
 
@@ -151,7 +158,7 @@ class WebUIActivity : ComponentActivity() {
         WebView.setWebContentsDebuggingEnabled(developerOptionsEnabled && enableWebDebugging)
 
         val pluginDir =
-            File(PathHelper.getWorkingPath(Axeron.getAxeronInfo().isRoot(),AxeronApiConstant.folder.PARENT_PLUGIN), plugin.dirId)
+            File(PathHelper.getWorkingPath(plugin.root, AxeronApiConstant.folder.PARENT_PLUGIN), plugin.dirId)
         val webRoot = File(pluginDir, "webroot")
 
         insets = Insets(0, 0, 0, 0)
@@ -399,7 +406,7 @@ class WebUIActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        webView.apply {
+        if (::webView.isInitialized) webView.apply {
             stopLoading()
             removeAllViews()
             destroy()

@@ -3,7 +3,9 @@ package frb.axeron.manager.ui.util
 import android.util.Log
 import frb.axeron.api.Axeron
 import frb.axeron.shell.Axsh
-import kotlin.concurrent.thread
+import java.io.BufferedReader
+import kotlinx.coroutines.Dispatchers
+import kotlin.coroutines.EmptyCoroutineContext
 
 /** What a process is, which decides its icon in Process Manager. */
 enum class ProcKind {
@@ -179,45 +181,54 @@ echo '#STATM'; cat /proc/${'$'}p/statm
         exec(arrayOf("/system/bin/sh", "-c", script, "sh", *args))
 
     /** Runs [argv] on the server and returns what it printed; null when it cannot be asked. */
-    private fun exec(argv: Array<String>): String? {
+    private fun exec(argv: Array<String>): String? = readProcess(argv) { it.readText() }
+
+    private fun <T> readProcess(argv: Array<String>, consume: (BufferedReader) -> T): T? {
         if (!Axeron.pingBinder()) return null
         return try {
             val process = Axsh.exec(argv, null, null)
             runCatching { process.outputStream.close() }
-            // Drained apart so a chatty stderr can never stall the shell.
-            thread(isDaemon = true, name = "ProcReadErr") {
-                runCatching { process.errorStream.readBytes() }
+            // Reuse the IO pool and discard stderr in bounded chunks.
+            Dispatchers.IO.dispatch(EmptyCoroutineContext) {
+                runCatching {
+                    process.errorStream.use { errors ->
+                        val buffer = ByteArray(4096)
+                        while (errors.read(buffer) != -1) Unit
+                    }
+                }
             }
-            val out = process.inputStream.bufferedReader().readText()
+            val out = process.inputStream.bufferedReader().use(consume)
             process.waitFor()
-            runCatching { process.inputStream.close() }
             out
-        } catch (e: Throwable) {
-            Log.w(TAG, "exec failed: ${e.message}")
+        } catch (e: Exception) {
+            Log.w(TAG, "Cannot read process output", e)
             null
         }
     }
 
-    /** Every live process, or null when the server could not be asked. */
+    /** Parse the native list as it arrives, without retaining a second full copy. */
     fun snapshot(): ProcSnapshot? {
-        val text = runHelper("list")
-        if (text != null) {
-            val parsed = parseHelperSnapshot(text)
-            if (parsed != null) return parsed
+        val exe = helperPath
+        if (exe != null && helperFailures < HELPER_MAX_FAILURES) {
+            val result = readProcess(arrayOf(exe, "list"), ::parseHelperSnapshot)
+            if (result != null) {
+                helperFailures = 0
+                return result
+            }
+            if (Axeron.pingBinder()) helperFailures++
         }
         return scriptSnapshot()
     }
 
-    private fun parseHelperSnapshot(text: String): ProcSnapshot? {
-        val header = text.substringBefore('\n').trim().split(' ')
-        if (header.size < 3 || header[0] != HELPER_MAGIC) return null
-        val takenAt = header[2].toLongOrNull() ?: return null
-
+    private fun parseHelperSnapshot(input: BufferedReader): ProcSnapshot? {
+        val header = input.readLine()?.trim()?.split(' ') ?: return null
+        val takenAt = header.getOrNull(2)?.toLongOrNull()
+        val valid = header.firstOrNull() == HELPER_MAGIC && takenAt != null
         val rows = ArrayList<RawProc>(1024)
-        for (line in text.lineSequence().drop(1)) {
-            parseHelperRow(line)?.let { rows.add(it) }
+        input.forEachLine { line ->
+            if (valid) parseHelperRow(line)?.let(rows::add)
         }
-        return if (rows.isEmpty()) null else ProcSnapshot(rows, takenAt)
+        return if (rows.isEmpty() || takenAt == null) null else ProcSnapshot(rows, takenAt)
     }
 
     private fun parseHelperRow(line: String): RawProc? {

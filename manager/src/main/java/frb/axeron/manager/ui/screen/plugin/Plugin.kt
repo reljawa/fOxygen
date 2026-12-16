@@ -77,7 +77,15 @@ import frb.axeron.manager.ui.viewmodel.ViewModelGlobal
 import frb.axeron.manager.ui.webui.WebUIActivity
 import frb.axeron.server.PluginInfo
 import frb.axeron.server.PluginInstaller
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.CompositionLocalProvider
+import frb.axeron.manager.ui.component.LocalBannerAnimationAllowed
+import frb.axeron.manager.ui.navigation.LocalTabPreview
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Destination<RootGraph>
@@ -89,16 +97,24 @@ fun PluginScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelGlo
     val pluginViewModel = viewModelGlobal.pluginViewModel
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(LocalTabScrollStates.current?.pluginBar ?: rememberTopAppBarState())
 
-    LaunchedEffect(Unit, pluginViewModel.plugins, pluginViewModel.isNeedRefresh) {
-        if (pluginViewModel.plugins.isEmpty() || pluginViewModel.isNeedRefresh) {
-            pluginViewModel.fetchModuleList()
+    val preview = LocalTabPreview.current
+    LaunchedEffect(preview, pluginViewModel.isNeedRefresh) {
+        if (!preview) pluginViewModel.ensureLoaded()
+    }
+
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val paths = pluginViewModel.watchedPaths
+    if (!preview && paths.isNotEmpty()) LaunchedEffect(lifecycle, paths) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            delay(160) // A tab visited only during a burst of taps needs no observers.
+            pluginViewModel.watchBanners(paths)
         }
     }
 
     val listState = LocalTabScrollStates.current?.plugin ?: rememberLazyListState()
     var showFab by remember { mutableStateOf(true) }
 
-    LaunchedEffect(listState) {
+    if (!preview) LaunchedEffect(listState) {
         var lastIndex = listState.firstVisibleItemIndex
         var lastOffset = listState.firstVisibleItemScrollOffset
 
@@ -119,9 +135,14 @@ fun PluginScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelGlo
             }
     }
 
+    var openedId by rememberSaveable { mutableStateOf<String?>(null) }
     val webUILauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
-    ) { pluginViewModel.fetchModuleList() }
+    ) {
+        val id = openedId
+        openedId = null
+        if (id == null) pluginViewModel.fetchModuleList() else pluginViewModel.refreshOne(id)
+    }
 
     Scaffold(
         topBar = {
@@ -244,35 +265,39 @@ fun PluginScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelGlo
             }
         }
     ) { paddingValues ->
-        PluginList(
-            navigator = navigator,
-            settings = settingsViewModel,
-            viewModel = pluginViewModel,
-            modifier = Modifier.padding(paddingValues),
-            onInstallModule = {
-                navigator.navigateOnce(
-                    FlashScreenDestination(
-                        FlashIt.FlashPlugins(
-                            listOf(
-                                PluginInstaller(it)
+        val animate = LocalBannerAnimationAllowed.current && !listState.isScrollInProgress
+        CompositionLocalProvider(LocalBannerAnimationAllowed provides animate) {
+            PluginList(
+                navigator = navigator,
+                settings = settingsViewModel,
+                viewModel = pluginViewModel,
+                modifier = Modifier.padding(paddingValues),
+                onInstallModule = {
+                    navigator.navigateOnce(
+                        FlashScreenDestination(
+                            FlashIt.FlashPlugins(
+                                listOf(
+                                    PluginInstaller(it)
+                                )
                             )
                         )
                     )
-                )
-            },
-            onClickModule = { plugin ->
-                if (plugin.hasWebUi) {
-                    webUILauncher.launch(
-                        Intent(context, WebUIActivity::class.java).apply {
-                            putExtra("id", plugin.prop.id)
-                        }
-                    )
-                }
-            },
-            context = context,
-            snackBarHost = snackBarHost,
-            listState = listState
-        )
+                },
+                onClickModule = { plugin ->
+                    if (plugin.hasWebUi && openedId == null) {
+                        openedId = plugin.dirId
+                        webUILauncher.launch(
+                            Intent(context, WebUIActivity::class.java).apply {
+                                putExtra("id", plugin.dirId)
+                            }
+                        )
+                    }
+                },
+                context = context,
+                snackBarHost = snackBarHost,
+                listState = listState
+            )
+        }
     }
 }
 

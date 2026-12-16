@@ -144,6 +144,7 @@ class PrivilegeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun grant(uid: Int) {
+        edits++
         Axeron.updateFlagsForUid(uid, MASK_PERMISSION, FLAG_ALLOWED)
         privileges = privileges.toMutableMap().apply {
             this[uid]?.let {
@@ -154,6 +155,7 @@ class PrivilegeViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun revoke(uid: Int) {
+        edits++
         Axeron.updateFlagsForUid(uid, MASK_PERMISSION, 0)
         privileges = privileges.toMutableMap().apply {
             this[uid]?.let {
@@ -170,8 +172,16 @@ class PrivilegeViewModel(application: Application) : AndroidViewModel(applicatio
 
     private var loadJob: Job? = null
 
+    private var lastLoaded = 0L
+    private var lastDaemon: android.os.IBinder? = null
+    private var edits = 0L
+
     fun loadInstalledApps(refresh: Boolean = true) {
         if (isRefreshing && refresh) return
+        if (!refresh && (loadJob?.isActive == true ||
+            (lastDaemon === Axeron.getBinder() && lastLoaded != 0L &&
+                android.os.SystemClock.elapsedRealtime() - lastLoaded < 3000L))) return
+        val revision = edits
 
         // Hanya satu pemuatan yang boleh jalan: pemuatan lama yang selesai belakangan tidak
         // boleh menimpa hasil yang lebih baru.
@@ -183,12 +193,12 @@ class PrivilegeViewModel(application: Application) : AndroidViewModel(applicatio
             // getFlagsForUid mengembalikan "tidak diizinkan" untuk semua app, itu yang mereset
             // daftar. Kalau tidak terjangkau, pakai status sebelumnya.
             val previous = privileges
-            val reachableBefore = Axeron.pingBinder()
+            val binder = Axeron.getBinder()
             val cached = cachedGranted
 
             val selfUid = android.os.Process.myUid()
 
-            val result = withContext(Dispatchers.IO) {
+            val (result, valid) = withContext(Dispatchers.IO) {
                 // Sebelumnya semua paket (termasuk ratusan app sistem) di-loadLabel dan di-IPC ke daemon
                 // satu per satu, lalu baru dibuang oleh filter di UI. Buang dulu di sini.
                 val packages = getApplications().filter {
@@ -196,7 +206,22 @@ class PrivilegeViewModel(application: Application) : AndroidViewModel(applicatio
                     (info.flags and ApplicationInfo.FLAG_SYSTEM) == 0 && info.uid != selfUid
                 }
 
-                // loadLabel + getFlagsForUid (Binder) dibagi ke beberapa worker.
+                // Preserve the previous grant set on a failed/short reply. The
+                // convenience API would turn a transport error into all zeros.
+                val grants = try {
+                    check(binder != null && binder.isBinderAlive)
+                    val service = Axeron.requireService()
+                    check(service.asBinder() === binder)
+                    val ids = packages.map { it.applicationInfo!!.uid }
+                    frb.axeron.manager.ui.util.uidFlags(ids, FLAG_ALLOWED) {
+                        service.getFlagsForUids(it, MASK_PERMISSION)
+                    }
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Exception) {
+                    null
+                }
+
                 val workers = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
                 val chunkSize = ((packages.size + workers - 1) / workers).coerceAtLeast(1)
                 val loaded = coroutineScope {
@@ -212,8 +237,7 @@ class PrivilegeViewModel(application: Application) : AndroidViewModel(applicatio
                                 LoadedApp(
                                     packageInfo,
                                     appInfo.loadLabel(pm).toString(),
-                                    if (reachableBefore) granted(appInfo.uid)
-                                    else previous[appInfo.uid]?.isAdded ?: (appInfo.uid in cached),
+                                    grants?.get(appInfo.uid) ?: previous[appInfo.uid]?.isAdded ?: (appInfo.uid in cached),
                                     usesShizuku,
                                     hasTermuxLib
                                 )
@@ -232,18 +256,24 @@ class PrivilegeViewModel(application: Application) : AndroidViewModel(applicatio
                         usesShizuku = app.usesShizuku,
                         hasTermuxLib = app.hasTermuxLib
                     )
-                }
+                } to (grants != null)
             }
 
-            val trusted = reachableBefore && Axeron.pingBinder()
+            if (revision != edits) {
+                isRefreshing = false
+                return@launch
+            }
+            val trusted = valid && binder === Axeron.getBinder() && binder?.isBinderAlive == true
             privileges = if (trusted) {
                 result
             } else {
                 result.mapValues { (uid, app) ->
-                    previous[uid]?.let { app.copy(isAdded = it.isAdded) } ?: app
+                    app.copy(isAdded = previous[uid]?.isAdded ?: (uid in cached))
                 }
             }
             if (trusted) {
+                lastLoaded = android.os.SystemClock.elapsedRealtime()
+                lastDaemon = binder
                 saveGrantedCache(result.values.filter { it.isAdded }.map { it.uid }.toSet())
             }
             isRefreshing = false
@@ -261,6 +291,9 @@ class PrivilegeViewModel(application: Application) : AndroidViewModel(applicatio
  */
 private object TermuxLibScanner {
     private const val LIB_NAME = "libtermux.so"
+    private val entries = (android.os.Build.SUPPORTED_ABIS.toList() + listOf(
+        "arm64-v8a", "armeabi-v7a", "armeabi", "x86", "x86_64", "riscv64", "mips", "mips64"
+    )).distinct().map { "lib/$it/$LIB_NAME" }
     private val cache = ConcurrentHashMap<String, Pair<Long, Boolean>>()
 
     fun has(info: PackageInfo): Boolean {
@@ -284,13 +317,7 @@ private object TermuxLibScanner {
 
     private fun containsLib(apkPath: String): Boolean = try {
         ZipFile(apkPath).use { zip ->
-            val entries = zip.entries()
-            var found = false
-            while (!found && entries.hasMoreElements()) {
-                val name = entries.nextElement().name
-                found = name.startsWith("lib/") && name.endsWith("/$LIB_NAME")
-            }
-            found
+            entries.any { zip.getEntry(it) != null }
         }
     } catch (_: Exception) {
         false

@@ -12,7 +12,9 @@ import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.interaction.collectIsPressedAsState
-import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithCache
+import frb.axeron.manager.ui.component.LocalBannerAnimationAllowed
+import frb.axeron.manager.ui.navigation.LocalTabPreview
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
@@ -60,6 +62,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
@@ -336,7 +339,8 @@ fun PluginItem(
     val prop = remember(plugin) { plugin.prop }
     var showExtraSetDialog by remember { mutableStateOf(false) }
 
-    val source = viewModel.banners[plugin]
+    val source by remember(viewModel, plugin) { derivedStateOf { viewModel.banners[plugin] } }
+    val pending by remember(viewModel, plugin) { derivedStateOf { viewModel.requested(plugin.dirId) } }
     PluginConfig(
         showExtraSetDialog,
         plugin,
@@ -382,7 +386,8 @@ fun PluginItem(
             val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
             val useBanner = prefs.getBoolean("use_banner", true)
 
-            if (useBanner && source != null) {
+            val banner = source
+            if (useBanner && banner != null) {
                 val colorScheme = MaterialTheme.colorScheme
                 val fadeColor = colorScheme.surfaceVariant
                 val alpha = 0.5f
@@ -394,12 +399,13 @@ fun PluginItem(
                 ) {
                     // The old request remains visible until replacement bytes arrive.
                     // The painter then holds the last successful still until decode succeeds.
-                    val slot = source.slot
-                    var data by remember(slot) { mutableStateOf(source.cached()) }
+                    val slot = banner.slot
+                    var data by remember(slot) { mutableStateOf(banner.cached()) }
                     val needsFirstFrame = remember(slot) { !hasBannerFrame(slot) }
-                    val wantLive = StartupMotion.settled || needsFirstFrame
-                    LaunchedEffect(source, wantLive) {
-                        if (wantLive) source.load()?.let { next ->
+                    val wantLive = !LocalTabPreview.current && LocalBannerAnimationAllowed.current &&
+                        (StartupMotion.settled || needsFirstFrame)
+                    LaunchedEffect(banner, wantLive) {
+                        if (wantLive) banner.load()?.let { next ->
                             if (next.digest != data?.digest) data = next
                         }
                     }
@@ -414,9 +420,8 @@ fun PluginItem(
                         modifier = Modifier
                             .fillMaxWidth()
                             .fillMaxHeight()
-                            .drawBehind {
-                                drawRect(
-                                    Brush.verticalGradient(
+                            .drawWithCache {
+                                val gradient = Brush.verticalGradient(
                                         colors = listOf(
                                             fadeColor.copy(alpha = 0.0f),
                                             fadeColor.copy(alpha = alpha)
@@ -424,7 +429,7 @@ fun PluginItem(
                                         startY = 0f,
                                         endY = size.height
                                     )
-                                )
+                                onDrawBehind { drawRect(gradient) }
                             }
                     )
                 }
@@ -620,8 +625,8 @@ fun PluginItem(
                             horizontalArrangement = Arrangement.End,
                         ) {
                             AxSwitch(
-                                enabled = (if (plugin.enabled) !plugin.updateDisable else !plugin.updateEnable) && !plugin.remove && !plugin.updateInstall,
-                                checked = plugin.enabled && !plugin.remove,
+                                enabled = pending == null && (if (plugin.enabled) !plugin.updateDisable else !plugin.updateEnable) && !plugin.remove && !plugin.updateInstall,
+                                checked = (pending ?: plugin.enabled) && !plugin.remove,
                                 onCheckedChange = onCheckChanged,
                                 interactionSource = if (!plugin.hasWebUi) interactionSource else null
                             )
@@ -639,7 +644,7 @@ fun PluginItem(
 
                     AnimatedVisibility(
                         visible = expanded,
-                        enter = fadeIn(tween(240, delayMillis = 70)) +
+                        enter = fadeIn(tween(180)) +
                                 expandVertically(
                                     spring(
                                         dampingRatio = Spring.DampingRatioNoBouncy,

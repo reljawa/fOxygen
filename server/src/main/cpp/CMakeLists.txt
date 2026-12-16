@@ -45,3 +45,6 @@ if (NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
     add_custom_command(TARGET libaxps.so POST_BUILD
             COMMAND ${CMAKE_STRIP} --remove-section=.comment "${CMAKE_LIBRARY_OUTPUT_DIRECTORY}/libaxps.so")
 endif()
+
+# Loaded by the server only. Keep the buffered path for old servers and unsupported filesystems.
+add_library(axpipe SHARED plugin_pipe.cpp)

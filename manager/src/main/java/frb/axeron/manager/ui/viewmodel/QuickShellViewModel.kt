@@ -193,6 +193,7 @@ class QuickShellViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun clear() {
+        session.discardPendingOutput()
         terminal.clear()
     }
 

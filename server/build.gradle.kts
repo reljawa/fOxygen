@@ -13,7 +13,7 @@ android {
         externalNativeBuild {
             cmake {
                 arguments += "-DANDROID_STL=none"
-                targets += listOf("libaxeron.so", "libaxdrop.so", "libaxps.so")
+                targets += listOf("libaxeron.so", "libaxdrop.so", "libaxps.so", "axpipe")
                 // Hanya kompilasi native untuk perangkat Android (ARM).
                 abiFilters += listOf("arm64-v8a", "armeabi-v7a")
             }
@@ -30,6 +30,7 @@ android {
     buildFeatures {
         buildConfig = true
         prefab = true
+        aidl = true
     }
 }
 

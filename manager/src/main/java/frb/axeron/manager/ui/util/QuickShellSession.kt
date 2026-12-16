@@ -67,6 +67,38 @@ class QuickShellSession(private val application: Application) {
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val callbacks = java.util.concurrent.ConcurrentLinkedQueue<() -> Unit>()
+    private val scheduled = java.util.concurrent.atomic.AtomicBoolean(false)
+    @Volatile private var outputGeneration = 0L
+
+    // Use the same queue for process markers and both streams. Bound each
+    // main-thread turn so a long log cannot monopolize the message loop.
+    private val dispatchCallbacks = object : Runnable {
+        override fun run() {
+            try {
+                val deadline = System.nanoTime() + 1_500_000L
+                repeat(64) {
+                    val callback = callbacks.poll() ?: return
+                    callback()
+                    if (System.nanoTime() >= deadline) return
+                }
+            } finally {
+                scheduled.set(false)
+                if (callbacks.isNotEmpty()) scheduleCallbacks()
+            }
+        }
+    }
+
+    private fun scheduleCallbacks() {
+        if (scheduled.compareAndSet(false, true)) mainHandler.post(dispatchCallbacks)
+    }
+
+    private fun deliver(callback: () -> Unit) {
+        callbacks.add(callback)
+        scheduleCallbacks()
+    }
+
+    fun discardPendingOutput() { outputGeneration++ }
 
     @Volatile
     private var resultListener: ResultListener? = null
@@ -229,12 +261,13 @@ class QuickShellSession(private val application: Application) {
 
     private fun postError(error: String) {
         val listener = resultListener ?: return
-        mainHandler.post { listener.onError(error) }
+        val generation = outputGeneration
+        deliver { if (generation == outputGeneration) listener.onError(error) }
     }
 
     private fun postProcess(block: ProcessListener.() -> Unit) {
         val listener = processListener ?: return
-        mainHandler.post { listener.block() }
+        deliver { listener.block() }
     }
 
     private fun close(closeable: Closeable?) {
@@ -519,7 +552,8 @@ class QuickShellSession(private val application: Application) {
         private fun output(part: String) {
             val listener = resultListener ?: return
             lastOutput.set(part)
-            mainHandler.post { listener.output(part) }
+            val generation = outputGeneration
+            deliver { if (generation == outputGeneration) listener.output(part) }
         }
     }
 

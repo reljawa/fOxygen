@@ -3,10 +3,9 @@ package frb.axeron.manager.ui.component
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.os.IBinder
 import android.util.LruCache
-import frb.axeron.api.Axeron
-import frb.axeron.api.AxeronFileService
+import frb.axeron.manager.ui.util.PluginFiles
+import frb.axeron.server.ModuleProp
 import frb.axeron.manager.AxeronApplication.Companion.axeronApp
 import frb.axeron.server.PluginInfo
 import frb.axeron.shared.AxeronApiConstant
@@ -31,12 +30,17 @@ private const val MAX_FRAME_EDGE = 720
 
 /** One source per plugin per list refresh. The slot survives a rename or reinstall,
  * but only the digest of the actual bytes identifies a decoded image. */
-internal class PluginBannerSource(plugin: PluginInfo, root: Boolean) {
-    private val prop = plugin.prop
+internal class PluginBannerSource private constructor(private val prop: ModuleProp, private val root: Boolean) {
+    constructor(plugin: PluginInfo, root: Boolean) : this(plugin.prop, root)
+    fun renewed() = PluginBannerSource(prop, root)
+
     val slot = "plugin.v2:${if (root) "root" else "adb"}:${prop.id}"
     private val path = prop.banner
     private val remote = path.startsWith("https://", true) || path.startsWith("http://", true)
     private val dir = File(PathHelper.getWorkingPath(root, AxeronApiConstant.folder.PARENT_PLUGIN), prop.id)
+
+    val localPath = if (remote || path.startsWith('/') || ".." in path.split('/')) null
+        else File(dir, path.split('/').filter { it.isNotEmpty() && it != "." }.joinToString("/")).absolutePath
 
     // A scroll back into view reuses the result. A fresh plugin listing checks
     // the content again even if a ZIP preserved timestamps, version and length.
@@ -74,8 +78,7 @@ internal class PluginBannerSource(plugin: PluginInfo, root: Boolean) {
                 body.byteStream().use { it.readLimited(MAX_BANNER_BYTES) }
             }
         } else {
-            if (path.startsWith('/') || ".." in path.split('/')) return null
-            fileService()?.setFileInputStream(File(dir, path).absolutePath)
+            PluginFiles.open(localPath ?: return null)
                 ?.use { it.readLimited(MAX_BANNER_BYTES) }
         } ?: return null
         if (raw.isEmpty()) return null
@@ -88,21 +91,6 @@ internal class PluginBannerSource(plugin: PluginInfo, root: Boolean) {
         private val reads = HashMap<PluginBannerSource, Deferred<BannerData?>>()
         private val bytes = object : LruCache<PluginBannerSource, BannerData>(8 * 1024 * 1024) {
             override fun sizeOf(key: PluginBannerSource, value: BannerData) = value.bytes.size
-        }
-
-        // AxeronFileService registers a death listener and is retained by the API.
-        // Reuse one wrapper until the server binder changes.
-        private var binder: IBinder? = null
-        private var service: AxeronFileService? = null
-
-        @Synchronized
-        private fun fileService(): AxeronFileService? {
-            val current = Axeron.getBinder() ?: return null
-            if (binder !== current || service == null) {
-                binder = current
-                service = Axeron.newFileService()
-            }
-            return service
         }
     }
 }

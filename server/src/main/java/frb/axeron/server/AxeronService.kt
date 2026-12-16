@@ -1074,7 +1074,18 @@ open class AxeronService :
         return axshServer?.socketName
     }
 
+    private val pluginUi by lazy {
+        PluginUiService(isRoot) { enforceManagerPermission("pluginUi") }
+    }
+
     override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+        if (code == PLUGIN_UI_TRANSACTION) {
+            data.enforceInterface(BINDER_DESCRIPTOR)
+            enforceManagerPermission("pluginUi")
+            reply!!.writeNoException()
+            reply.writeStrongBinder(pluginUi)
+            return true
+        }
         if (code == ServerConstants.BINDER_TRANSACTION_getApplications) {
             data.enforceInterface(BINDER_DESCRIPTOR)
             enforceManagerPermission("getApplications")

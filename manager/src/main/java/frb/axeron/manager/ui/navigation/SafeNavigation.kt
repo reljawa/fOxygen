@@ -15,3 +15,6 @@ fun DestinationsNavigator.navigateOnce(direction: Direction) {
         launchSingleTop = true
     }
 }
+
+internal val LocalTabPreview = androidx.compose.runtime.compositionLocalOf { false }
+internal val LocalSettingsOpen = androidx.compose.runtime.staticCompositionLocalOf<(Direction) -> Unit> { {} }

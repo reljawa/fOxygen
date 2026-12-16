@@ -79,6 +79,7 @@ class CommandRunViewModel(application: Application) : AndroidViewModel(applicati
                 -1
             }
             terminal.endStreams()
+            terminal.awaitIdle()
             withContext(Dispatchers.Main) {
                 finishedAt = SystemClock.elapsedRealtime()
                 state = State.Finished(code)

@@ -2,7 +2,6 @@ package frb.axeron.manager.ui.webui;
 
 import android.annotation.SuppressLint;
 import android.content.Context;
-import android.os.RemoteException;
 import android.util.Log;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
@@ -18,7 +17,7 @@ import java.io.InputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.zip.GZIPInputStream;
 
-import frb.axeron.api.Axeron;
+import frb.axeron.manager.ui.util.PluginFiles;
 import frb.axeron.server.util.AxWebLoader;
 import frb.axeron.shared.PathHelper;
 
@@ -113,26 +112,23 @@ public class AxPathHandler implements AxWebLoader.PathHandler {
         try {
             File file = getCanonicalFileIfChild(mDirectory, path);
             if (file != null) {
-                Log.d(TAG, "Requested path: " + getCanonicalDirPath(file));
-                var fs = Axeron.newFileService();
-                if (fs == null) return null;
-                InputStream is = handleSvgzStream(
-                        file.getPath(),
-                        fs.setFileInputStream(getCanonicalDirPath(file))
-                );
-//                if (is == null) {
-//                    Log.d(TAG, "Requested path is null: " + getCanonicalDirPath(file));
-//                    return null;
-//                }
+                InputStream raw = PluginFiles.open(file.getAbsolutePath());
+                if (raw == null) return new WebResourceResponse(null, null, null);
+                InputStream is;
+                try {
+                    is = handleSvgzStream(file.getPath(), raw);
+                } catch (IOException e) {
+                    raw.close();
+                    throw e;
+                }
                 String mimeType = guessMimeType(path);
-                Log.d(TAG, "Requested path is: " + getCanonicalDirPath(file));
                 return new WebResourceResponse(mimeType, null, is);
             } else {
                 Log.e(TAG, String.format(
                         "The requested file: %s is outside the mounted directory: %s", path,
                         mDirectory));
             }
-        } catch (IOException | RemoteException e) {
+        } catch (Exception e) {
             Log.e(TAG, "Error opening the requested path: " + path);
         }
         return new WebResourceResponse(null, null, null);

@@ -70,21 +70,31 @@ class ActivateViewModel : ViewModel() {
     var axeronInfo by mutableStateOf(AxeronInfo())
         private set
 
-    var isShizukuActive by mutableStateOf(
-        Axeron.getShizukuService() != null
-    )
+    var isShizukuActive by mutableStateOf(false)
         private set
 
+    private var shizukuCheck: kotlinx.coroutines.Job? = null
+    private val shizukuIo = Dispatchers.IO.limitedParallelism(1)
+
     fun setShizukuIntercept(enable: Boolean) {
-        viewModelScope.launch(Dispatchers.Main) {
-            isShizukuActive = enable
-            Axeron.enableShizukuService(enable)
+        shizukuCheck?.cancel()
+        isShizukuActive = enable
+        shizukuCheck = viewModelScope.launch {
+            isShizukuActive = kotlinx.coroutines.withContext(shizukuIo) {
+                Axeron.enableShizukuService(enable)
+                Axeron.getShizukuService() != null
+            }
         }
     }
 
     fun checkShizukuIntercept() {
-        viewModelScope.launch(Dispatchers.Main) {
-            isShizukuActive = Axeron.pingBinder() && Axeron.getShizukuService() != null
+        viewModelScope.launch {
+            if (shizukuCheck?.isActive == true) return@launch
+            shizukuCheck = launch {
+                isShizukuActive = kotlinx.coroutines.withContext(shizukuIo) {
+                    Axeron.pingBinder() && Axeron.getShizukuService() != null
+                }
+            }
         }
     }
 

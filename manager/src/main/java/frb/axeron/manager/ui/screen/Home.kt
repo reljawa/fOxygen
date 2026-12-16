@@ -601,12 +601,13 @@ fun StatusCard(
 
                         var time by remember { mutableLongStateOf(0) }
 
-                        LaunchedEffect(Unit) {
-                            while (true) {
+                        val preview = frb.axeron.manager.ui.navigation.LocalTabPreview.current
+                        LaunchedEffect(preview) {
+                            do {
                                 time =
                                     SystemClock.elapsedRealtime() - axeronInfo.serverInfo.starting
-                                delay(1000)
-                            }
+                                if (!preview) delay(1000)
+                            } while (!preview)
                         }
                         val daySingular = stringResource(R.string.day_singular)
                         val dayPlural = stringResource(R.string.day_plural)

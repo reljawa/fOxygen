@@ -87,7 +87,7 @@ fun PrivilegeScreen(
     val scrollBehavior = TopAppBarDefaults.pinnedScrollBehavior(LocalTabScrollStates.current?.privilegeBar ?: rememberTopAppBarState())
     val listState = LocalTabScrollStates.current?.privilege ?: rememberLazyListState()
 
-    UseLifecycle(
+    if (!frb.axeron.manager.ui.navigation.LocalTabPreview.current) UseLifecycle(
         {
             privilegeViewModel.loadInstalledApps(false)
         }

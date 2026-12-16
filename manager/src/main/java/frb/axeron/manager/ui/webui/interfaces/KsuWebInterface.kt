@@ -214,21 +214,10 @@ class KsuWebInterface(
 
     @JavascriptInterface
     fun moduleInfo(): String {
-        val pluginInfos = Axeron.getPlugins()
-        var currentModuleInfo: Map<String, Any?> = emptyMap()
-        val moduleId = modDir.getName()
-        for (i in 0 until pluginInfos.size) {
-            val currentInfo = pluginInfos[i]
-
-            if (currentInfo.prop.id != moduleId) {
-                continue
-            }
-
-            currentModuleInfo = flattenOneLevel(currentInfo.toMap()).toMutableMap().also {
-                it["moduleDir"] = modDir
-            }
-            break
-        }
+        val currentInfo = Axeron.getPluginById(modDir.name)?.takeIf { it.prop.id == modDir.name }
+        val currentModuleInfo = currentInfo?.let { info ->
+            flattenOneLevel(info.toMap()).toMutableMap().also { it["moduleDir"] = modDir }
+        } ?: emptyMap()
         return GsonBuilder()
             .setObjectToNumberStrategy(ToNumberPolicy.LONG_OR_DOUBLE)
             .create()

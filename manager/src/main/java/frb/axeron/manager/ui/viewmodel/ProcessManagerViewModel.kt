@@ -151,8 +151,15 @@ class ProcessManagerViewModel(application: Application) : AndroidViewModel(appli
         pollJob = null
     }
 
+    private val manual = kotlinx.coroutines.channels.Channel<Unit>(kotlinx.coroutines.channels.Channel.CONFLATED)
+    init {
+        viewModelScope.launch(Dispatchers.IO) {
+            for (request in manual) refreshOnce()
+        }
+    }
+
     fun refreshNow() {
-        viewModelScope.launch(Dispatchers.IO) { refreshOnce() }
+        manual.trySend(Unit)
     }
 
     fun select(pid: Int) {
@@ -401,7 +408,7 @@ class ProcessManagerViewModel(application: Application) : AndroidViewModel(appli
             ProcSort.CPU -> filtered.sortedWith(compareByDescending<ProcInfo> { it.cpu }.thenByDescending { it.rssBytes })
             ProcSort.MEMORY -> filtered.sortedByDescending { it.rssBytes }
             ProcSort.PID -> filtered.sortedBy { it.pid }
-            ProcSort.NAME -> filtered.sortedBy { it.name.lowercase() }
+            ProcSort.NAME -> filtered.sortedWith(compareBy(String.CASE_INSENSITIVE_ORDER) { it.name })
         }
     }
 

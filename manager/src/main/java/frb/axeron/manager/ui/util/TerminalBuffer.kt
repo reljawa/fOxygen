@@ -2,7 +2,10 @@ package frb.axeron.manager.ui.util
 
 import android.os.Handler
 import android.os.Looper
-import android.os.SystemClock
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
+import kotlin.coroutines.EmptyCoroutineContext
+import java.util.concurrent.atomic.AtomicReference
 import android.util.Log
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
@@ -31,12 +34,9 @@ import java.util.concurrent.atomic.AtomicBoolean
  * - `ESC[2J`, `ESC[J`, `ESC[H`, `ESC c` clear the screen back to [markScreenStart].
  * - SGR colour sequences stay in the text for ANSI rendering; other control sequences are dropped.
  *
- * Threading (same idea as a state list filled from the main thread): callers on any thread only
- * enqueue; ALL parsing, [clear] and publishing happen on the main thread, in short time slices
- * (~[SLICE_MS] ms) so a flood (e.g. `dumpsys`) never freezes the UI. Because the store changes
- * and the [Snapshot] is published in the same main-thread step, the UI can never draw a
- * snapshot that no longer matches the store (the cause of crashes when clearing mid-output),
- * and [clear] takes effect immediately, dropping whatever output was still queued.
+ * A single ordered consumer parses writes and spools them on IO. UI readers use
+ * absolute positions and tolerate lines trimmed since the last published snapshot.
+ * Publication is coalesced. Clear drops queued data and invalidates stale versions.
  *
  * Storage: the last [maxLines] in memory by default. [setUnlimited] keeps every line instead,
  * spooled to a file in [spoolDir] with only a ~13 byte index entry per line in memory, so
@@ -95,16 +95,32 @@ class TerminalBuffer<K : Any>(
      * queue is thrown away (only [setUnlimited] survives), so there is no backlog to wait for.
      */
     fun clear() = runOnMain {
-        val keep = ArrayList<Op>()
-        while (true) {
-            val op = queue.poll() ?: break
-            if (op is Op.SetUnlimited) keep.add(op)
-        }
-        synchronized(stateLock) {
-            keep.forEach(::applyLocked)
+        val barriers = ArrayList<Op.Flush>()
+        val empty = synchronized(stateLock) {
+            if (closed) return@synchronized null
+            var mode: Op.SetUnlimited? = null
+            synchronized(inputLock) {
+                while (true) {
+                    when (val op = queue.poll() ?: break) {
+                        is Op.Flush -> barriers.add(op)
+                        is Op.SetUnlimited -> mode = op
+                        else -> Unit
+                    }
+                }
+            }
             applyLocked(Op.Clear)
+            mode?.let { applyLocked(it) }
+            capture()
         }
-        publish()
+        empty?.let { publish(it) }
+        barriers.forEach { it.done.complete(Unit) }
+    }
+
+    /** Wait for all preceding output to be visible before enabling Save/Copy. */
+    suspend fun awaitIdle() {
+        val done = CompletableDeferred<Unit>()
+        enqueue(Op.Flush(done))
+        done.await()
     }
 
     /**
@@ -114,9 +130,20 @@ class TerminalBuffer<K : Any>(
     fun setUnlimited(enabled: Boolean) = enqueue(Op.SetUnlimited(enabled))
 
     /** Releases the spool file. Later writes are ignored. */
-    fun close() = synchronized(stateLock) {
-        closed = true
-        store.close()
+    fun close() {
+        val barriers = ArrayList<Op.Flush>()
+        synchronized(stateLock) {
+            synchronized(inputLock) {
+                if (closed) return
+                closed = true
+                while (true) {
+                    val op = queue.poll() ?: break
+                    if (op is Op.Flush) barriers.add(op)
+                }
+            }
+            store.close()
+        }
+        barriers.forEach { it.done.complete(Unit) }
     }
 
     // ---- reading ----
@@ -239,46 +266,62 @@ class TerminalBuffer<K : Any>(
         data class Write<K>(val kind: K, val chunk: String) : Op
         data class AppendLine<K>(val kind: K, val text: String) : Op
         data class SetUnlimited(val enabled: Boolean) : Op
+        data class Flush(val done: CompletableDeferred<Unit>) : Op
         data object EndStreams : Op
         data object MarkScreenStart : Op
         data object Clear : Op
     }
 
+    private val inputLock = Any()
     private val queue = ConcurrentLinkedQueue<Op>()
     private val drainScheduled = AtomicBoolean(false)
     private val drainTask = Runnable { drain() }
+    private val pendingSnapshot = AtomicReference<Snapshot?>()
+    private val postSnapshot = Runnable { pendingSnapshot.getAndSet(null)?.let(::publish) }
 
     private fun enqueue(op: Op) {
-        queue.add(op)
+        synchronized(inputLock) {
+            if (closed) {
+                if (op is Op.Flush) op.done.complete(Unit)
+                return
+            }
+            queue.add(op)
+        }
         scheduleDrain()
     }
 
     private fun scheduleDrain() {
-        if (drainScheduled.compareAndSet(false, true)) mainHandler.post(drainTask)
+        if (drainScheduled.compareAndSet(false, true)) {
+            Dispatchers.IO.dispatch(EmptyCoroutineContext, drainTask)
+        }
     }
 
     private fun runOnMain(block: () -> Unit) {
         if (Looper.myLooper() == Looper.getMainLooper()) block() else mainHandler.post(block)
     }
 
-    /**
-     * Main thread only. Applies queued ops for at most [SLICE_MS] ms, publishes, and yields so
-     * frames can render; the rest continues in the next slice.
-     */
     private fun drain() {
-        drainScheduled.set(false)
-        var applied = false
-        val deadline = SystemClock.uptimeMillis() + SLICE_MS
-        synchronized(stateLock) {
+        try {
             while (true) {
-                val op = queue.poll() ?: break
-                applyLocked(op)
-                applied = true
-                if (SystemClock.uptimeMillis() >= deadline) break
+                val op: Op
+                val next = synchronized(stateLock) {
+                    op = queue.poll() ?: return
+                    if (op !is Op.Flush) applyLocked(op)
+                    capture()
+                }
+                if (op is Op.Flush) {
+                    mainHandler.post {
+                        publish(next)
+                        op.done.complete(Unit)
+                    }
+                } else if (pendingSnapshot.getAndSet(next) == null) {
+                    mainHandler.postDelayed(postSnapshot, 16L)
+                }
             }
+        } finally {
+            drainScheduled.set(false)
+            if (queue.isNotEmpty()) scheduleDrain()
         }
-        if (applied) publish()
-        if (!queue.isEmpty()) scheduleDrain()
     }
 
     /** Called with [stateLock] held. */
@@ -313,6 +356,7 @@ class TerminalBuffer<K : Any>(
             }
 
             is Op.SetUnlimited -> switchStore(op.enabled)
+            is Op.Flush -> Unit
             Op.EndStreams -> closeStreams()
             Op.MarkScreenStart -> {
                 closeStreams()
@@ -342,7 +386,7 @@ class TerminalBuffer<K : Any>(
     private var store: Store<K> =
         if (unlimited && spoolDir != null) SpoolStore(spoolDir, 0) else RingStore(maxLines, 0)
     private val streams = HashMap<K, StreamState>()
-    private var closed = false
+    @Volatile private var closed = false
     private var screenStart = 0L
     private var version = 0L
     private var generation = 0
@@ -369,7 +413,9 @@ class TerminalBuffer<K : Any>(
         val s = streams.getOrPut(kind) { StreamState() }
         var dirty = false
 
-        for (c in chunk) {
+        var i = 0
+        while (i < chunk.length) {
+            val c = chunk[i++]
             if (s.escape.isNotEmpty()) {
                 s.escape.append(c)
                 if (isEscapeComplete(s.escape)) {
@@ -396,7 +442,9 @@ class TerminalBuffer<K : Any>(
 
                 else -> if (c >= ' ' || c == '\t') {
                     applyCarriageReturn(s)
-                    s.text.append(c)
+                    val start = i - 1
+                    while (i < chunk.length && chunk[i] >= ' ') i++
+                    s.text.append(chunk, start, i)
                     dirty = true
                 }
             }
@@ -486,11 +534,11 @@ class TerminalBuffer<K : Any>(
 
     private val mainHandler by lazy { Handler(Looper.getMainLooper()) }
 
-    /** Main thread only: store and snapshot change in the same step, so they always match. */
-    private fun publish() {
-        snapshot = synchronized(stateLock) {
-            Snapshot(store.head, store.tail, version, generation, store is SpoolStore)
-        }
+    private fun capture() = Snapshot(store.head, store.tail, version, generation, store is SpoolStore)
+
+    // Never overwrite a Clear or Flush with a delayed snapshot.
+    private fun publish(next: Snapshot) {
+        if (!closed && next.version > snapshot.version) snapshot = next
     }
 
     // ---- storage ----
@@ -719,7 +767,6 @@ class TerminalBuffer<K : Any>(
         const val TAG = "TerminalBuffer"
         const val ESC = '\u001B'
         const val MAX_ESCAPE = 64
-        const val SLICE_MS = 8L
 
         fun isEscapeComplete(seq: StringBuilder): Boolean {
             if (seq.length > MAX_ESCAPE) return true

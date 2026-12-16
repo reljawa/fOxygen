@@ -18,6 +18,9 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -162,7 +165,7 @@ fun PluginList(
         }
 
         if (success) {
-            viewModel.fetchModuleList()
+            viewModel.refreshOne(plugin.dirId)
         }
         if (success) {
             successUninstall.format(plugin.prop.name)
@@ -199,7 +202,7 @@ fun PluginList(
         }
 
         if (success) {
-            viewModel.fetchModuleList()
+            viewModel.refreshOne(plugin.dirId)
         }
     }
 
@@ -242,7 +245,13 @@ fun PluginList(
                 else -> {
                     itemsIndexed(viewModel.pluginList, key = { _, item -> item.dirId.ifBlank { item.prop.id } }) { index, plugin ->
                         val scope = rememberCoroutineScope()
-                        val updatedModule = viewModel.updateFor(plugin)
+                        val updatedModule by remember(viewModel, plugin) {
+                            derivedStateOf { viewModel.updateFor(plugin) }
+                        }
+                        val id = plugin.dirId
+                        val expanded by remember(viewModel, id) {
+                            derivedStateOf { viewModel.expandedPluginId == id }
+                        }
 
                         // Rises in on the app's entrance, like the cards on Home (first cards only).
                         Box(Modifier.riseIn(index = index.coerceAtMost(6), distance = 40.dp)) {
@@ -259,23 +268,9 @@ fun PluginList(
                                 scope.launch { onModuleRestore(plugin) }
                             },
                             onCheckChanged = {
-                                scope.launch {
-                                    val success = loadingDialog.withLoading {
-                                        withContext(Dispatchers.IO) {
-                                            AxeronPluginService.togglePlugin(
-                                                plugin.dirId,
-                                                !plugin.enabled
-                                            )
-                                        }
-                                    }
-
-                                    if (success) {
-                                        viewModel.fetchModuleList()
-                                    } else {
-                                        val message =
-                                            if (plugin.enabled) failedDisable else failedEnable
-                                        snackBarHost.showSnackbar(message.format(plugin.prop.name))
-                                    }
+                                viewModel.toggle(plugin) {
+                                    val message = if (plugin.enabled) failedDisable else failedEnable
+                                    scope.launch { snackBarHost.showSnackbar(message.format(plugin.prop.name)) }
                                 }
                             },
                             onUpdate = {
@@ -292,10 +287,10 @@ fun PluginList(
                             onClick = {
                                 onClickModule(plugin)
                             },
-                            expanded = viewModel.expandedPluginId == plugin.prop.id,
+                            expanded = expanded,
                             onExpandToggle = {
                                 viewModel.expandedPluginId =
-                                    if (viewModel.expandedPluginId == plugin.prop.id) null else plugin.prop.id
+                                    if (viewModel.expandedPluginId == id) null else id
                             }
                         )
                         }
