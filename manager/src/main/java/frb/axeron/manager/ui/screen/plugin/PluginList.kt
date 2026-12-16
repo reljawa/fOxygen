@@ -11,7 +11,6 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.SnackbarHostState
 import androidx.compose.material3.Text
@@ -19,12 +18,7 @@ import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.pulltorefresh.PullToRefreshBox
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.produceState
-import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.nestedscroll.nestedScroll
@@ -87,7 +81,7 @@ fun PluginList(
                 runCatching {
                     axeronApp.okhttpClient.newCall(
                         Request.Builder().url(changelogUrl).build()
-                    ).execute().body!!.string()
+                    ).execute().use { it.body?.string().orEmpty() }
                 }
             }
         }
@@ -246,16 +240,9 @@ fun PluginList(
                 }
 
                 else -> {
-                    itemsIndexed(viewModel.pluginList) { index, plugin ->
+                    itemsIndexed(viewModel.pluginList, key = { _, item -> item.dirId.ifBlank { item.prop.id } }) { index, plugin ->
                         val scope = rememberCoroutineScope()
-                        val updatedModule by produceState(
-                            key1 = plugin.prop.id,
-                            initialValue = Triple("", "", "")
-                        ) {
-                            value = withContext(Dispatchers.IO) {
-                                viewModel.checkUpdate(plugin)
-                            }
-                        }
+                        val updatedModule = viewModel.updateFor(plugin)
 
                         // Rises in on the app's entrance, like the cards on Home (first cards only).
                         Box(Modifier.riseIn(index = index.coerceAtMost(6), distance = 40.dp)) {

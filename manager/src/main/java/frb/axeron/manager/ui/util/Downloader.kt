@@ -11,6 +11,7 @@ import android.os.Environment
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.core.content.ContextCompat
+import frb.axeron.manager.BuildConfig
 import frb.axeron.manager.AxeronApplication.Companion.axeronApp
 import frb.axeron.manager.ui.util.module.LatestVersionInfo
 import okhttp3.Request
@@ -82,8 +83,9 @@ fun isNewerVersion(remote: String, current: String): Boolean {
 }
 
 fun checkNewVersion(): LatestVersionInfo {
-    val url = "https://api.github.com/repos/Youngupdatesource/fOxygen/releases/latest"
     val defaultValue = LatestVersionInfo()
+    if (BuildConfig.FORK_REPO.isBlank()) return defaultValue
+    val url = "https://api.github.com/repos/${BuildConfig.FORK_REPO}/releases/latest"
     runCatching {
         axeronApp.okhttpClient.newCall(Request.Builder().url(url).build()).execute()
             .use { response ->
@@ -102,7 +104,9 @@ fun checkNewVersion(): LatestVersionInfo {
                     for (i in 0 until assets.length()) {
                         val asset = assets.getJSONObject(i)
                         val name = asset.optString("name")
-                        if (name.endsWith(".apk", ignoreCase = true)) {
+                        if (name.endsWith(".apk", ignoreCase = true) &&
+                            ("-universal-" in name || android.os.Build.SUPPORTED_ABIS.any { "-$it-" in name })
+                        ) {
                             downloadUrl = asset.optString("browser_download_url", downloadUrl)
                             break
                         }

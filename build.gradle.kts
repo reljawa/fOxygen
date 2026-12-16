@@ -16,8 +16,12 @@ plugins {
 }
 
 apply(from = "api/manifest.gradle.kts")
-val verCode = findProperty("api_version_code") as Int
-val verName = "1.4"
+// The app can ship an update without changing the Axeron IPC/API version (30000).
+val verCode = 30001
+val verName = "1.5"
+val targetAbi = providers.gradleProperty("foxygenAbi").orNull
+val supportedAbis = listOf("arm64-v8a", "armeabi-v7a")
+require(targetAbi == null || targetAbi in supportedAbis) { "Unsupported foxygenAbi: $targetAbi" }
 
 val localProperties = Properties().apply {
     val localPropertiesFile = rootProject.file("local.properties")
@@ -48,7 +52,7 @@ subprojects {
                 versionName = verName
                 // Hanya perangkat Android (ARM). x86 / x86_64 (emulator, Chromebook) tidak disertakan.
                 ndk {
-                    abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+                    abiFilters += targetAbi?.let { listOf(it) } ?: supportedAbis
                 }
             }
             packaging {

@@ -3,20 +3,10 @@ package frb.axeron.manager.ui.component
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import android.graphics.drawable.BitmapDrawable
 import android.net.Uri
-import androidx.core.graphics.drawable.toBitmap
-import coil.imageLoader
-import coil.request.ImageRequest
-import coil.request.SuccessResult
-import frb.axeron.api.Axeron
-import frb.axeron.server.PluginInfo
-import frb.axeron.shared.AxeronApiConstant
-import frb.axeron.shared.PathHelper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.ByteArrayOutputStream
-import java.io.File
 import java.io.InputStream
 import android.graphics.Canvas
 import android.graphics.Color
@@ -55,7 +45,7 @@ fun adaptiveShortcutBitmap(source: Bitmap): Bitmap {
     return result
 }
 
-private fun InputStream.readLimited(limit: Int): ByteArray? {
+internal fun InputStream.readLimited(limit: Int): ByteArray? {
     val out = ByteArrayOutputStream()
     val buffer = ByteArray(32 * 1024)
     var total = 0
@@ -98,40 +88,7 @@ suspend fun readShortcutBitmap(context: Context, uri: Uri): Bitmap? = withContex
     }
 }
 
-suspend fun loadPluginBannerBitmap(context: Context, plugin: PluginInfo): Bitmap? {
-    val banner = plugin.prop.banner
-    if (banner.isEmpty()) return null
-    return try {
-        if (banner.startsWith("http", true)) {
-            val request = ImageRequest.Builder(context)
-                .data(banner)
-                .size(SHORTCUT_ICON_SIZE_PX * 2)
-                .allowHardware(false)
-                .build()
-            val result = context.imageLoader.execute(request)
-            if (result is SuccessResult) {
-                val drawable = result.drawable
-                val bitmap = (drawable as? BitmapDrawable)?.bitmap ?: drawable.toBitmap()
-                squareBitmap(bitmap)
-            } else {
-                null
-            }
-        } else {
-            withContext(Dispatchers.IO) {
-                val dir = File(
-                    PathHelper.getWorkingPath(
-                        Axeron.getAxeronInfo().isRoot(),
-                        AxeronApiConstant.folder.PARENT_PLUGIN
-                    ),
-                    plugin.prop.id
-                )
-                val stream = Axeron.newFileService()
-                    ?.setFileInputStream(File(dir, banner).absolutePath)
-                val bytes = stream?.use { it.readLimited(SHORTCUT_IMAGE_MAX_BYTES) }
-                bytes?.let { decodeShortcutBitmap(it) }
-            }
-        }
-    } catch (e: Exception) {
-        null
-    }
+internal suspend fun loadPluginBannerBitmap(source: PluginBannerSource): Bitmap? {
+    val data = source.load() ?: return null
+    return withContext(Dispatchers.Default) { decodeShortcutBitmap(data.bytes) }
 }

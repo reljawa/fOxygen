@@ -284,6 +284,7 @@ open class AxeronService :
                     ).absolutePath
                 )
                 .put("AXERONLIB", getManagerApplicationInfo()?.nativeLibraryDir)
+                .put("AX_INSTALL_PERMS", "1")
                 .put("AXERONVER", VERSION_CODE.toString())
                 .put(
                     "TMPDIR",

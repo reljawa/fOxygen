@@ -297,7 +297,8 @@ fun HomeScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelGloba
 @Composable
 fun SupportCard() {
     val uriHandler = LocalUriHandler.current
-    val githubRepo = "https://github.com/Youngupdatesource/fOxygen"
+    if (BuildConfig.FORK_REPO.isBlank()) return
+    val githubRepo = "https://github.com/${BuildConfig.FORK_REPO}"
 
     ElevatedCard(
         colors = CardDefaults.elevatedCardColors(containerColor = cardContainerColor(MaterialTheme.colorScheme.surfaceContainerLow)),
@@ -824,7 +825,8 @@ private fun InfoRow(icon: ImageVector, label: String, value: String) {
 @Composable
 fun IssueReportCard() {
     val uriHandler = LocalUriHandler.current
-    val githubIssueUrl = "https://github.com/Youngupdatesource/fOxygen/issues"
+    if (BuildConfig.FORK_REPO.isBlank()) return
+    val githubIssueUrl = "https://github.com/${BuildConfig.FORK_REPO}/issues"
 
     ElevatedCard(
         colors = CardDefaults.elevatedCardColors(containerColor = cardContainerColor(MaterialTheme.colorScheme.surfaceContainerLow)),

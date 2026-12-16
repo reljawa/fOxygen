@@ -77,8 +77,6 @@ ui_print() {
 
 abort() {
   ui_print "$1"
-  [ -n "$PLUGPATH" ] && rm -rf "$PLUGPATH"
-  rm -rf "$TMPDIR"
   exit 1
 }
 
@@ -118,8 +116,10 @@ grep_get_prop() {
 #PLUGIN_INSTALLER
 
 api_level_arch_detect() {
-  API=$(grep_get_prop ro.build.version.sdk)
-  ABI=$(grep_get_prop ro.product.cpu.abi)
+  API=$(getprop ro.build.version.sdk)
+  ABI=$(getprop ro.product.cpu.abi)
+  [ -n "$API" ] || API=$(grep_get_prop ro.build.version.sdk)
+  [ -n "$ABI" ] || ABI=$(grep_get_prop ro.product.cpu.abi)
   if [ "$ABI" = "arm64-v8a" ]; then
     ARCH=arm64
     ABI32=armeabi-v7a
@@ -150,12 +150,12 @@ set_perm() {
 
 # $1 = MODPATH
 set_perm_recursive() {
-  find "$1" -type d 2>/dev/null | while read -r dir; do
-    set_perm "$dir" "$2" "$3" "$4"
-  done
-  find "$1" \( -type f -o -type l \) 2>/dev/null | while read -r file; do
-    set_perm "$file" "$2" "$3" "$5"
-  done
+  # A custom script may request different directory and file modes.
+  # Batch operations also preserve embedded spaces and newlines.
+  [ -d "$1" ] && [ ! -L "$1" ] || return 1
+  find "$1" \( -type f -o -type d \) -exec chown "$2:$3" {} + &&
+    find "$1" -type f -exec chmod "$5" {} + &&
+    find "$1" -depth -type d -exec chmod "$4" {} +
 }
 
 reset_manager() {
@@ -226,74 +226,144 @@ uninstall_axmanager() {
   pkill -f axeron_server
 }
 
+# Use the APK's BusyBox unzip for consistent -x handling on different Android
+# releases. Keep normal tool dispatch for scripts supplied by the plugin.
+ax_unzip() {
+  if [ -n "$AX_BUSYBOX_CMD" ]; then
+    "$AX_BUSYBOX_CMD" unzip "$@"
+  else
+    unzip "$@"
+  fi
+}
+
+ax_install_permissions() {
+  if [ "$AX_INSTALL_PERMS" = 1 ] && [ -x "$AXERONLIB/libaxeron.so" ]; then
+    (cd "$1" && "$AXERONLIB/libaxeron.so" --install-perms)
+    local status=$?
+    case "$status" in
+      0) return 0 ;;
+      126|127) ;; # binary unavailable on this system
+      *) return "$status" ;;
+    esac
+  fi
+  # Older servers have no native installer. Batch ordinary paths, exclude
+  # links, and keep whitespace/newlines intact without a read loop.
+  find "$1" \( -type f -o -type d \) -exec chown 2000:2000 {} + &&
+    find "$1" \( -type f -o -type d \) -exec chmod 0755 {} +
+}
+
+# Only these managed directories participate in rollback. The script can
+# of course make its own changes outside MODPATH.
+ax_install_cleanup() {
+  cd / || return 1
+  if [ "$ax_committed" != 1 ]; then
+    [ "$ax_new_flags" = 1 ] && rm -rf "$ax_flags"
+    [ "$ax_new_plugin" = 1 ] && rm -rf "$ax_target"
+    if [ -d "$ax_work/old" ]; then
+      mv "$ax_work/old" "$ax_target" || { ui_print "! Backup: $ax_work/old"; return 1; }
+    fi
+    if [ -d "$ax_work/old_flags" ]; then
+      mv "$ax_work/old_flags" "$ax_flags" || { ui_print "! Backup: $ax_work/old_flags"; return 1; }
+    fi
+  fi
+  rm -rf "$ax_work"
+}
+
 install_plugin() {
   local AUTO_ENABLE=$1
-  [ -n "$TMPDIR" ] || abort "! TMPDIR is not set"
-  TMPDIR="$TMPDIR/install"
-  rm -rf "$TMPDIR"
-  mkdir -p "$TMPDIR"
-  cd "$TMPDIR" || exit
-  
-  api_level_arch_detect
-  
+  # The API appends 'exit 0' after this call. Fail with exit, never return
+  # early on a failed extraction or we would report a successful install.
+  case "$AXERONDIR" in
+    /?*) ;;
+    *) ui_print "! Invalid AXERONDIR"; exit 1 ;;
+  esac
+  [ -f "$ZIPFILE" ] || { ui_print "! Missing ZIP"; exit 1; }
+  ax_committed=0
+  ax_new_plugin=0
+  ax_new_flags=0
+  ax_work=$(mktemp -d "$AXERONDIR/.install.XXXXXXXX") || exit 1
+  trap 'ax_install_cleanup; exit 1' EXIT
+  trap 'exit 1' HUP INT TERM
+  TMPDIR="$ax_work/tmp"
+  local stage="$ax_work/new" cr line
+  mkdir -p "$TMPDIR" "$stage" || abort "! Cannot create staging directory"
+  cd "$TMPDIR" || abort "! Cannot enter staging directory"
+
   TMPPROP=$TMPDIR/module.prop
-  unzip -o "$ZIPFILE" module.prop -d "$TMPDIR" >&2
-  [ ! -f "$TMPPROP" ] && abort "! Error: module.prop not detected!"
+  # Some unzip implementations report a missing optional customize.sh as 11.
+  ax_unzip -oq "$ZIPFILE" module.prop customize.sh -d "$TMPDIR" 2>"$TMPDIR/unzip.log" ||
+    [ "$?" = 11 ] || { cat "$TMPDIR/unzip.log" >&2; abort "! Invalid plugin ZIP"; }
+  [ -f "$TMPPROP" ] && [ ! -L "$TMPPROP" ] || abort "! Missing module.prop"
+  [ ! -L "$TMPDIR/customize.sh" ] || abort "! Invalid customize.sh"
 
-  local MODROOT="$AXERONDIR/plugins"
-  local MODROOT_UPDATE="$AXERONDIR/plugins_update"
-  MODID=$(grep_prop id "$TMPPROP")
-  MODNAME=$(grep_prop name "$TMPPROP")
-  MODAUTH=$(grep_prop author "$TMPPROP")
-  MODPLUGIN=$(grep_prop axeronPlugin "$TMPPROP")
-  
-  [ -z "$MODPLUGIN" ] && abort "! This module not supporting AxManager Plugin!"
+  MODID= MODNAME= MODAUTH= MODPLUGIN=
+  cr=$(printf '\r')
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%"$cr"}
+    case "$line" in
+      id=*) MODID=${line#*=} ;;
+      name=*) MODNAME=${line#*=} ;;
+      author=*) MODAUTH=${line#*=} ;;
+      axeronPlugin=*) MODPLUGIN=${line#*=} ;;
+    esac
+  done < "$TMPPROP"
+  case "$MODID" in
+    ''|[!a-zA-Z]*|*[!a-zA-Z0-9._-]*) abort "! Invalid plugin id" ;;
+  esac
+  case "$MODPLUGIN" in ''|*[!0-9]*) abort "! Invalid axeronPlugin" ;; esac
+  [ "$MODPLUGIN" -le "$AXERONVER" ] || abort "! Requires AxManager API >= $MODPLUGIN"
+  api_level_arch_detect
+  local MODROOT="$AXERONDIR/plugins" MODROOT_UPDATE="$AXERONDIR/plugins_update"
+  mkdir -p "$MODROOT" "$MODROOT_UPDATE" || abort "! Cannot create plugin directories"
+  ax_target="$MODROOT/$MODID"
+  ax_flags="$MODROOT_UPDATE/$MODID"
+  MODPATH=$ax_target
+  MODPATH_UPDATE=$ax_flags
+  [ ! -L "$ax_target" ] && [ ! -L "$ax_flags" ] || abort "! Invalid plugin directory"
 
-  [ "$MODPLUGIN" -gt "$AXERONVER" ] && abort "! This module need AxManager Version >= $MODPLUGIN!"
-
-  MODPATH=$MODROOT/$MODID
-  MODPATH_UPDATE=$MODROOT_UPDATE/$MODID
-  
-  rm -rf "$MODPATH"
-  mkdir -p "$MODPATH"
-  
   print_title "$MODNAME" "by $MODAUTH"
   print_title "Powered by AxManager"
-
-  unzip -o "$ZIPFILE" customize.sh -d "$MODPATH" >&2
-
-  if ! grep -q '^SKIPUNZIP=1$' "$MODPATH"/customize.sh 2>/dev/null; then
+  if [ -f "$TMPDIR/customize.sh" ]; then
+    # Normalize DOS line endings before testing installer directives.
+    sed "s/$cr\$//" "$TMPDIR/customize.sh" > "$stage/customize.sh" || abort "! Cannot read customize.sh"
+  fi
+  if ! grep -q '^SKIPUNZIP=1$' "$stage/customize.sh" 2>/dev/null; then
     ui_print "- Extracting module files"
-    unzip -o "$ZIPFILE" -x 'META-INF/*' -d "$MODPATH" >&2
-    set_perm_recursive "$MODPATH" 2000 2000 0755 0755
+    ax_unzip -oq "$ZIPFILE" -x 'META-INF/*' 'customize.sh' -d "$stage" >&2 ||
+      abort "! Failed to extract plugin"
+    ax_install_permissions "$stage" || abort "! Failed to set permissions"
   fi
 
-  # System tools first again; a plugin can opt in to BusyBox applets by
-  # declaring ASH_STANDALONE=1 in its customize.sh (same rule as action/service).
-  ax_prefer_system_tools
-  if grep -q '^ASH_STANDALONE=1$' "$MODPATH"/customize.sh 2>/dev/null; then
-    ASH_STANDALONE=1
-    export ASH_STANDALONE
-    (set -o standalone) 2>/dev/null && set -o standalone
+  if [ -d "$ax_target" ]; then
+    mv "$ax_target" "$ax_work/old" || abort "! Cannot back up plugin"
   fi
-
-  # Load customization script
-  [ -f "$MODPATH"/customize.sh ] && . "$MODPATH"/customize.sh
-  
-  rm -rf \
-  "$MODPATH"/system/placeholder "$MODPATH"/customize.sh \
-  "$MODPATH"/README.md "$MODPATH"/.git*
-  rmdir -p "$MODPATH" 2>/dev/null
-  
-  cd /
-  rm -rf "$TMPDIR"
-
-  rm -rf "$MODPATH_UPDATE"
-  mkdir -p "$MODPATH_UPDATE"
-  touch "$MODPATH"/update
-  touch "$MODPATH_UPDATE"/update_install
-  [ -n "$AUTO_ENABLE" ] && [ "$AUTO_ENABLE" != "true" ] && touch "$MODPATH/disable"
-  
+  mv "$stage" "$ax_target" || abort "! Cannot install plugin"
+  ax_new_plugin=1
+  if [ -f "$MODPATH/customize.sh" ]; then
+    if grep -q '^ASH_STANDALONE=1$' "$MODPATH/customize.sh"; then
+      ASH_STANDALONE=1
+      export ASH_STANDALONE
+      (set -o standalone) 2>/dev/null && set -o standalone
+    fi
+    . "$MODPATH/customize.sh"
+  fi
+  cd / || abort "! Cannot leave temporary directory"
+  [ -f "$ax_target/module.prop" ] && [ ! -L "$ax_target/module.prop" ] ||
+    abort "! Missing installed module.prop"
+  rm -rf "$ax_target/system/placeholder" "$ax_target/customize.sh" \
+    "$ax_target/README.md" "$ax_target"/.git*
+  if [ -d "$ax_flags" ]; then
+    mv "$ax_flags" "$ax_work/old_flags" || abort "! Cannot back up update markers"
+  fi
+  mkdir "$ax_flags" || abort "! Cannot create update directory"
+  ax_new_flags=1
+  touch "$ax_target/update" "$ax_flags/update_install" || abort "! Cannot mark update"
+  if [ -n "$AUTO_ENABLE" ] && [ "$AUTO_ENABLE" != true ]; then
+    touch "$ax_target/disable" || abort "! Cannot mark disabled"
+  fi
+  ax_committed=1
+  trap - EXIT HUP INT TERM
+  ax_install_cleanup
   ui_print "- Done"
 }
 

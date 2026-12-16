@@ -18,7 +18,7 @@ endif()
 find_package(cxx REQUIRED CONFIG)
 
 add_executable(libaxeron.so
-        starter.cpp misc.cpp selinux.cpp cgroup.cpp igniter.cpp)
+        starter.cpp misc.cpp selinux.cpp cgroup.cpp igniter.cpp install_permissions.cpp)
 
 target_link_libraries(libaxeron.so log cxx::cxx)
 

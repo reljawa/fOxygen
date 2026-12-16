@@ -10,6 +10,14 @@ on:
           - Debug
           - Release
         default: Debug
+      abi:
+        description: Target architecture (universal for public releases)
+        type: choice
+        options:
+          - universal
+          - arm64-v8a
+          - armeabi-v7a
+        default: universal
       publish:
         description: Publish a GitHub release (requires Release and valid signing secrets)
         type: boolean
@@ -17,7 +25,7 @@ on:
       tag:
         description: Release tag used when publishing
         type: string
-        default: v1.4
+        default: v1.5
 
 concurrency:
   group: build-${{ github.ref }}
@@ -31,9 +39,9 @@ jobs:
       contents: write
     steps:
       - name: Validate inputs
-        if: ${{ inputs.publish && inputs.build_type != 'Release' }}
+        if: ${{ inputs.publish && (inputs.build_type != 'Release' || inputs.abi != 'universal') }}
         run: |
-          echo "::error::publishing requires build_type=Release"
+          echo "::error::publishing requires build_type=Release and abi=universal"
           exit 1
 
       - name: Checkout
@@ -97,11 +105,18 @@ jobs:
             echo "signing.keyPassword=$KP"
           } > local.properties
 
+      - name: Test plugin installer
+        run: python3 tools/test_plugin_install.py
+
       - name: Build
+        env:
+          ABI: ${{ inputs.abi }}
         run: |
           set -o pipefail
           chmod +x gradlew
-          ./gradlew :manager:assemble${{ inputs.build_type }} --stacktrace 2>&1 | tee build.log
+          args=()
+          if [ "$ABI" != "universal" ]; then args+=("-PfoxygenAbi=$ABI"); fi
+          ./gradlew :manager:assemble${{ inputs.build_type }} "${args[@]}" --stacktrace 2>&1 | tee build.log
 
       - name: Upload build log
         if: ${{ failure() }}

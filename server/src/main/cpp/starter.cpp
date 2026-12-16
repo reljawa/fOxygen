@@ -190,8 +190,12 @@ static int switch_cgroup() {
 
 // igniter.cpp: the plugin igniter, run as `libaxeron.so --igniter [...]`.
 int igniter_main(int argc, char **argv);
+int install_permissions(uid_t uid, gid_t gid);
 
 int main(int argc, char *argv[]) {
+    if (argc == 2 && strcmp(argv[1], "--install-perms") == 0) {
+        return install_permissions(2000, 2000);
+    }
     // Not a server start: no uid check, no SELinux or cgroup switch, just the igniter.
     if (argc > 1 && strcmp(argv[1], "--igniter") == 0) {
         return igniter_main(argc - 1, argv + 1);

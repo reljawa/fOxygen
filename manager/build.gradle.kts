@@ -10,11 +10,24 @@ plugins {
     id("kotlin-parcelize")
 }
 
+val forkRepo = providers.gradleProperty("foxygenRepo")
+    .orElse(providers.environmentVariable("GITHUB_REPOSITORY")).orElse("").get()
+require(forkRepo.isEmpty() || forkRepo.matches(Regex("[A-Za-z0-9-]+/[A-Za-z0-9_.-]+"))) {
+    "foxygenRepo must be OWNER/REPO"
+}
+val abiLabel = providers.gradleProperty("foxygenAbi").orElse("universal").get()
+
 android {
     namespace = "frb.axeron.manager"
 
     defaultConfig {
         applicationId = "com.foxygen.manager"
+        buildConfigField("String", "FORK_REPO", "\"$forkRepo\"")
+    }
+
+    androidResources {
+        // Retain every language listed in the app's locale configuration.
+        localeFilters += listOf("en", "in", "es", "pt", "ru", "fr", "de", "zh", "zh-rCN")
     }
 
     buildTypes {
@@ -37,7 +50,7 @@ android {
             .format(DateTimeFormatter.ofPattern("yyMMddHHmm"))
         outputs.all {
             val outputImpl = this as com.android.build.gradle.internal.api.BaseVariantOutputImpl
-            outputImpl.outputFileName = "fOxygen_v${versionName}_${versionCode}-${buildType.name}_$ts.apk"
+            outputImpl.outputFileName = "fOxygen_v${versionName}_${versionCode}-$abiLabel-${buildType.name}_$ts.apk"
 
             val outDir = File(rootDir, "out")
             val mappingPath = File(outDir, "mapping").absolutePath

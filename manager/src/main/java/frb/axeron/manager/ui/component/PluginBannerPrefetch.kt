@@ -3,141 +3,132 @@ package frb.axeron.manager.ui.component
 import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
-import androidx.core.graphics.drawable.toBitmap
-import coil.imageLoader
-import coil.request.ImageRequest
-import coil.request.SuccessResult
+import android.os.IBinder
+import android.util.LruCache
 import frb.axeron.api.Axeron
+import frb.axeron.api.AxeronFileService
+import frb.axeron.manager.AxeronApplication.Companion.axeronApp
 import frb.axeron.server.PluginInfo
 import frb.axeron.shared.AxeronApiConstant
 import frb.axeron.shared.PathHelper
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
+import okhttp3.Request
 import java.io.File
+import java.security.MessageDigest
 
-/**
- * Plugin banners, prepared before the list shows them.
- *
- * The card draws a banner only once it is composed, and a LazyColumn composes a card only when it
- * is about to be seen. Until then nothing was read, so each banner went: blank card -> Binder read
- * of the file -> decode -> pop in, which looked like flicker and delay while scrolling or after a
- * tab switch. Here every banner's file is read and one downscaled still frame is decoded as soon
- * as the plugin list is known. That frame goes into [BannerFrameCache] under the same key the card
- * uses, so [CachedBannerImage] has it on the card's very first frame; the live (animated) painter
- * then takes over exactly as before.
- */
+private const val MAX_BANNER_BYTES = 16 * 1024 * 1024
+private const val MAX_FRAME_EDGE = 720
 
-/** Bytes of banner files already read, so a file is not fetched over Binder twice. */
-internal object PluginBannerBytes {
-    private val cache = object : android.util.LruCache<String, ByteArray>(8 * 1024 * 1024) {
-        override fun sizeOf(key: String, value: ByteArray): Int = value.size
-    }
+/** One source per plugin per list refresh. The slot survives a rename or reinstall,
+ * but only the digest of the actual bytes identifies a decoded image. */
+internal class PluginBannerSource(plugin: PluginInfo, root: Boolean) {
+    private val prop = plugin.prop
+    val slot = "plugin.v2:${if (root) "root" else "adb"}:${prop.id}"
+    private val path = prop.banner
+    private val remote = path.startsWith("https://", true) || path.startsWith("http://", true)
+    private val dir = File(PathHelper.getWorkingPath(root, AxeronApiConstant.folder.PARENT_PLUGIN), prop.id)
 
-    fun get(key: String): ByteArray? = synchronized(this) { cache.get(key) }
-    fun put(key: String, value: ByteArray) = synchronized(this) { cache.put(key, value) }
-}
+    // A scroll back into view reuses the result. A fresh plugin listing checks
+    // the content again even if a ZIP preserved timestamps, version and length.
+    fun cached(): BannerData? = bytes.get(this)
 
-/** The key the card and the prefetch both use; they must agree for the frame to be found. */
-internal fun pluginBannerKey(plugin: PluginInfo): String =
-    "plugin_banner:${plugin.prop.id}:${plugin.prop.banner}"
-
-/** Reads a plugin's local banner file through the server (blocking: call off the main thread). */
-internal fun readPluginBannerBytes(plugin: PluginInfo): ByteArray? = try {
-    val dir = File(
-        PathHelper.getWorkingPath(
-            Axeron.getAxeronInfo().isRoot(),
-            AxeronApiConstant.folder.PARENT_PLUGIN
-        ),
-        plugin.prop.id
-    )
-    Axeron.newFileService()
-        ?.setFileInputStream(File(dir, plugin.prop.banner).absolutePath)
-        ?.use { it.readBytes() }
-} catch (e: Exception) {
-    null
-}
-
-private val bannerReadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-private val bannerReadsInFlight = HashMap<String, Deferred<ByteArray?>>()
-
-// Binder reads go to the server one after another, never as a burst.
-private val bannerReadGate = Semaphore(2)
-
-/**
- * A plugin banner's bytes, read at most once even when the prefetch and the card ask for the same
- * file at the same time (they used to read it twice, each over Binder, right when the Plugins tab
- * is also busy coming up). The read is shared, so one caller leaving does not cancel it.
- */
-internal suspend fun loadPluginBannerBytes(plugin: PluginInfo): ByteArray? {
-    val key = pluginBannerKey(plugin)
-    PluginBannerBytes.get(key)?.let { return it }
-    val read = synchronized(bannerReadsInFlight) {
-        bannerReadsInFlight.getOrPut(key) {
-            bannerReadScope.async {
-                try {
-                    bannerReadGate.withPermit {
-                        PluginBannerBytes.get(key)
-                            ?: readPluginBannerBytes(plugin)?.also { PluginBannerBytes.put(key, it) }
+    suspend fun load(): BannerData? {
+        cached()?.let { return it }
+        val task = synchronized(reads) {
+            reads.getOrPut(this) {
+                scope.async(start = CoroutineStart.LAZY) {
+                    try {
+                        gate.withPermit { cached() ?: read()?.also { bytes.put(this@PluginBannerSource, it) } }
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: Exception) {
+                        null
+                    } finally {
+                        synchronized(reads) { reads.remove(this@PluginBannerSource) }
                     }
-                } finally {
-                    synchronized(bannerReadsInFlight) { bannerReadsInFlight.remove(key) }
                 }
             }
         }
+        return task.await()
     }
-    return read.await()
-}
 
-private const val MAX_FRAME_EDGE = 720
+    private fun read(): BannerData? {
+        val raw = if (remote) {
+            // Revalidate the same URL using OkHttp's shared ETag/Last-Modified cache.
+            // Coil receives bytes, so an obsolete URL disk entry cannot win.
+            val request = Request.Builder().url(path).header("Cache-Control", "max-age=0").build()
+            axeronApp.okhttpClient.newCall(request).execute().use { response ->
+                if (!response.isSuccessful) return null
+                val body = response.body ?: return null
+                if (body.contentLength() > MAX_BANNER_BYTES) return null
+                body.byteStream().use { it.readLimited(MAX_BANNER_BYTES) }
+            }
+        } else {
+            if (path.startsWith('/') || ".." in path.split('/')) return null
+            fileService()?.setFileInputStream(File(dir, path).absolutePath)
+                ?.use { it.readLimited(MAX_BANNER_BYTES) }
+        } ?: return null
+        if (raw.isEmpty()) return null
+        return BannerData(raw, bannerDigest(raw))
+    }
 
-/** Warms [BannerFrameCache] with one still frame per plugin banner. Safe to call repeatedly. */
-suspend fun prefetchPluginBanners(context: Context, plugins: List<PluginInfo>) {
-    val app = context.applicationContext
-    val useBanner = app.getSharedPreferences("settings", Context.MODE_PRIVATE)
-        .getBoolean("use_banner", true)
-    if (!useBanner) return
-    withContext(Dispatchers.IO) {
-        for (plugin in plugins) {
-            if (plugin.prop.banner.isEmpty()) continue
-            val key = pluginBannerKey(plugin)
-            if (BannerFrameCache.frame(key) != null) continue
-            val frame = try {
-                loadFrame(app, plugin, key)
-            } catch (e: CancellationException) {
-                throw e
-            } catch (e: Exception) {
-                null
-            } ?: continue
-            BannerFrameCache.putFrame(key, frame)
+    companion object {
+        private val gate = Semaphore(2)
+        private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        private val reads = HashMap<PluginBannerSource, Deferred<BannerData?>>()
+        private val bytes = object : LruCache<PluginBannerSource, BannerData>(8 * 1024 * 1024) {
+            override fun sizeOf(key: PluginBannerSource, value: BannerData) = value.bytes.size
+        }
+
+        // AxeronFileService registers a death listener and is retained by the API.
+        // Reuse one wrapper until the server binder changes.
+        private var binder: IBinder? = null
+        private var service: AxeronFileService? = null
+
+        @Synchronized
+        private fun fileService(): AxeronFileService? {
+            val current = Axeron.getBinder() ?: return null
+            if (binder !== current || service == null) {
+                binder = current
+                service = Axeron.newFileService()
+            }
+            return service
         }
     }
 }
 
-private suspend fun loadFrame(context: Context, plugin: PluginInfo, key: String): Bitmap? {
-    val banner = plugin.prop.banner
-    if (banner.startsWith("http", true)) {
-        // Same URL the card requests later, so the download is not wasted: Coil keeps it on disk.
-        val request = ImageRequest.Builder(context)
-            .data(banner)
-            .size(MAX_FRAME_EDGE)
-            .allowHardware(false)
-            .build()
-        val result = context.imageLoader.execute(request)
-        return (result as? SuccessResult)?.drawable?.toBitmap()
+internal class BannerData(val bytes: ByteArray, val digest: String)
+
+internal fun bannerDigest(data: ByteArray): String =
+    MessageDigest.getInstance("SHA-256").digest(data).toHexString()
+
+// Limit speculative work to the first few cards. Other cards load on demand.
+// Never publish a speculative still over an existing known-good image.
+internal suspend fun prefetchPluginBanners(context: Context, banners: Collection<PluginBannerSource>) {
+    if (!context.getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean("use_banner", true)) return
+    withContext(Dispatchers.IO) {
+        for (source in banners.take(6)) {
+            ensureActive()
+            if (hasBannerFrame(source.slot)) continue
+            val data = source.load() ?: continue
+            val frame = decodeBannerStill(data.bytes) ?: continue
+            ensureActive()
+            BannerFrameCache.putFrame(source.slot, frame, contentId = data.digest)
+        }
     }
-    val bytes = loadPluginBannerBytes(plugin) ?: return null
-    return decodeSampled(bytes)
 }
 
-/** First frame of an image/GIF/WebP, downscaled by powers of two to at most [MAX_FRAME_EDGE]. */
-private fun decodeSampled(bytes: ByteArray): Bitmap? {
+internal fun decodeBannerStill(bytes: ByteArray): Bitmap? {
     val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
     BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
     if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null

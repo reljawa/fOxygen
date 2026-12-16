@@ -21,24 +21,13 @@ jobs:
         env:
           RELEASE_BODY: ${{ github.event.release.body }}
         run: |
-          MANIFEST_FILE="api/manifest.gradle.kts"
           CHANGELOG_DIR="fastlane/metadata/android/en-US/changelogs"
-          
-          if [ ! -f "$MANIFEST_FILE" ]; then
-            echo "error: $MANIFEST_FILE not found!"
+          # The manager and the Axeron API now have independent version codes.
+          VERSION_CODE=$(awk '/^val verCode = [0-9]+$/ {print $4; exit}' build.gradle.kts)
+          if [ -z "$VERSION_CODE" ]; then
+            echo "Missing application version code"
             exit 1
           fi
-          
-          MAJOR=$(grep 'val apiVersionMajor =' "$MANIFEST_FILE" | grep -o '[0-9]*' | head -n 1)
-          MINOR=$(grep 'val apiVersionMinor =' "$MANIFEST_FILE" | grep -o '[0-9]*' | head -n 1)
-          PATCH=$(grep 'val apiVersionPatch =' "$MANIFEST_FILE" | grep -o '[0-9]*' | head -n 1)
-          
-          if [ -z "$MAJOR" ] || [ -z "$MINOR" ] || [ -z "$PATCH" ]; then
-            echo "error: could not parse version components from $MANIFEST_FILE"
-            exit 1
-          fi
-          
-          VERSION_CODE=$((MAJOR * 10000 + MINOR * 1000 + PATCH))
           echo "detected version code: $VERSION_CODE"
           
           mkdir -p "$CHANGELOG_DIR"

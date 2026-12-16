@@ -15,7 +15,11 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -37,7 +41,6 @@ import coil.compose.rememberAsyncImagePainter
 import coil.request.ImageRequest
 import java.io.File
 import java.io.FileOutputStream
-import java.security.MessageDigest
 import java.util.concurrent.Executors
 
 /**
@@ -72,6 +75,8 @@ internal object BannerFrameCache {
         override fun sizeOf(key: String, value: Bitmap): Int = value.allocationByteCount
     }
     private val sizes = HashMap<String, IntSize>()
+    private val versions = LruCache<String, String>(64)
+    private val ids = LruCache<String, String>(96)
 
     /** Bumps when frames arrive from disk, so cards composed a moment earlier pick them up. */
     var revision by mutableIntStateOf(0)
@@ -101,8 +106,13 @@ internal object BannerFrameCache {
         else Bitmap.CompressFormat.WEBP
 
     private fun id(key: String): String =
-        MessageDigest.getInstance("SHA-1").digest(key.toByteArray())
-            .joinToString("") { "%02x".format(it) }
+        ids.get(key) ?: bannerDigest(key.toByteArray()).also { ids.put(key, it) }
+
+    @Synchronized
+    fun hasContent(key: String, contentId: String): Boolean {
+        val token = id(key)
+        return versions.get(token) == contentId && frames.get(token) != null
+    }
 
     private fun dir(context: Context): File =
         File(context.cacheDir, DIR_NAME).apply { if (!exists()) mkdirs() }
@@ -126,16 +136,17 @@ internal object BannerFrameCache {
      * Keeps [bitmap] as the frame for [key]. With [replace] false an existing frame stays; a new
      * frame is also written to disk for the next time the app starts.
      */
-    fun putFrame(key: String, bitmap: Bitmap, replace: Boolean = false) {
+    fun putFrame(key: String, bitmap: Bitmap, replace: Boolean = false, contentId: String? = null) {
         if (bitmap.allocationByteCount > MAX_BYTES / 2) return
         val frameId = id(key)
         val stored = synchronized(this) {
             if (replace || frames.get(frameId) == null) {
                 frames.put(frameId, bitmap)
+                if (contentId != null) versions.put(frameId, contentId)
                 true
             } else false
         }
-        if (stored) persist(frameId, bitmap)
+        if (stored) persist(frameId, bitmap, contentId)
     }
 
     /** Called once from Application.onCreate: starts reading the stills back in the background. */
@@ -147,7 +158,6 @@ internal object BannerFrameCache {
                 val files = diskFiles(dir(app))
                     .sortedByDescending { it.lastModified() }
                     .take(PRELOAD_MAX_FILES)
-                val now = System.currentTimeMillis()
                 for (file in files) {
                     val parsed = parseName(file.name) ?: continue
                     val bitmap = runCatching { BitmapFactory.decodeFile(file.path) }.getOrNull()
@@ -156,13 +166,15 @@ internal object BannerFrameCache {
                         continue
                     }
                     synchronized(this) {
-                        if (frames.get(parsed.first) == null) frames.put(parsed.first, bitmap)
+                        if (frames.get(parsed.first) == null) {
+                            frames.put(parsed.first, bitmap)
+                            file.nameWithoutExtension.substringAfter('@', "").takeIf { it.isNotEmpty() }
+                                ?.let { versions.put(parsed.first, it) }
+                        }
                         if (parsed.second != IntSize.Zero && sizes[parsed.first] == null) {
                             sizes[parsed.first] = parsed.second
                         }
                     }
-                    // Used again: keep it among the newest, so unused stills are what ages out.
-                    file.setLastModified(now)
                 }
             } catch (_: Throwable) {
                 // A missing still only means a blank first frame, as before.
@@ -173,28 +185,30 @@ internal object BannerFrameCache {
         }
     }
 
-    // File name: "<id>_<width>x<height>.webp" (the size the banner was drawn at, 0x0 if unknown).
+    // File name: "<id>_<width>x<height>[@digest].webp" (the size the banner was drawn at, 0x0 if unknown).
     private fun parseName(name: String): Pair<String, IntSize>? {
         val base = name.removeSuffix(FILE_EXT)
         val cut = base.indexOf('_')
         if (cut <= 0) return null
-        val dims = base.substring(cut + 1).split('x')
+        val dims = base.substring(cut + 1).substringBefore('@').split('x')
         val w = dims.getOrNull(0)?.toIntOrNull() ?: 0
         val h = dims.getOrNull(1)?.toIntOrNull() ?: 0
         return base.substring(0, cut) to IntSize(w, h)
     }
 
-    private fun persist(frameId: String, bitmap: Bitmap) {
+    private fun persist(frameId: String, bitmap: Bitmap, contentId: String?) {
         val app = appContext ?: return
         worker.execute {
             runCatching {
                 val dir = dir(app)
-                val existing = diskFiles(dir).firstOrNull { it.name.startsWith("${frameId}_") }
-                // A still that is already there is only rewritten once it is a day old, in case
-                // the banner file behind the same key was swapped.
-                if (existing != null &&
-                    System.currentTimeMillis() - existing.lastModified() < REFRESH_AFTER_MS
-                ) return@runCatching
+                // A queued write must not supersede a more recent successful decode.
+                if (frames.get(frameId) !== bitmap) return@runCatching
+                val existing = diskFiles(dir).filter { it.name.startsWith("${frameId}_") }
+                val suffix = contentId?.let { "@$it" }.orEmpty()
+                if (existing.any {
+                        if (contentId != null) it.nameWithoutExtension.endsWith(suffix)
+                        else System.currentTimeMillis() - it.lastModified() < REFRESH_AFTER_MS
+                    }) return@runCatching
 
                 var source = bitmap
                 if (source.config == Bitmap.Config.HARDWARE) {
@@ -212,10 +226,14 @@ internal object BannerFrameCache {
                 }
                 val drawn = synchronized(this) { sizes[frameId] } ?: IntSize.Zero
                 val tmp = File(dir, "$frameId.tmp")
-                FileOutputStream(tmp).use { source.compress(webpFormat, PERSIST_QUALITY, it) }
-                existing?.delete()
-                val target = File(dir, "${frameId}_${drawn.width}x${drawn.height}$FILE_EXT")
-                if (!tmp.renameTo(target)) tmp.delete()
+                val target = File(dir, "${frameId}_${drawn.width}x${drawn.height}$suffix$FILE_EXT")
+                try {
+                    val valid = FileOutputStream(tmp).use { source.compress(webpFormat, PERSIST_QUALITY, it) }
+                    if (!valid || frames.get(frameId) !== bitmap || !tmp.renameTo(target)) return@runCatching
+                    existing.filter { it != target }.forEach { it.delete() }
+                } finally {
+                    tmp.delete()
+                }
                 trim(dir)
             }
         }
@@ -269,6 +287,7 @@ fun CachedBannerImage(
     alpha: Float = 1f,
     alignment: Alignment = Alignment.Center,
     animate: Boolean = rememberBannerAnimate(),
+    contentId: String? = null,
 ) {
     val context = LocalContext.current
     var areaSize by remember(cacheKey) { mutableStateOf(BannerFrameCache.size(cacheKey)) }
@@ -287,47 +306,63 @@ fun CachedBannerImage(
     // there to show meanwhile: opening the app used to start every GIF decoder at once, on top
     // of the entrance animation. Without any still frame the banner is loaded right away.
     val settled = StartupMotion.settled
+    val loadImmediately = remember(cacheKey) { frame == null }
+    // Card expansion can generate dozens of sizes. Keep drawing the current
+    // painter scaled to its bounds and request one new size after motion ends.
+    var measured by remember(cacheKey) { mutableStateOf(IntSize.Zero) }
+    LaunchedEffect(cacheKey, measured) {
+        if (measured == IntSize.Zero || measured == areaSize) return@LaunchedEffect
+        if (areaSize != IntSize.Zero) delay(120)
+        areaSize = measured
+        BannerFrameCache.putSize(cacheKey, measured)
+    }
 
     Box(
         modifier = modifier.onSizeChanged {
-            if (it.width > 0 && it.height > 0 && it != areaSize) {
-                areaSize = it
-                BannerFrameCache.putSize(cacheKey, it)
-            }
+            if (it.width > 0 && it.height > 0) measured = it
         }
     ) {
         val live = animate && model != null && area.width > 0 && area.height > 0 &&
-            (settled || frame == null)
-        val painter = if (live) {
-            rememberAsyncImagePainter(
-                model = ImageRequest.Builder(context)
+            (settled || loadImmediately)
+        // Keep the still in a stable slot, but give every distinct byte sequence
+        // a different painter. A late success from the old request cannot be
+        // attributed to the new key. Do not restart a GIF for identical bytes.
+        val painter = if (live) key(cacheKey, contentId, area) {
+            val request = remember(context) {
+                ImageRequest.Builder(context)
                     .data(model)
-                    .memoryCacheKey("$cacheKey:${area.width}x${area.height}")
+                    .memoryCacheKey("$cacheKey:$contentId:${area.width}x${area.height}")
                     .size(area.width, area.height)
-                    .build(),
-                contentScale = ContentScale.Crop
-            )
+                    .crossfade(false)
+                    .build()
+            }
+            rememberAsyncImagePainter(model = request, contentScale = ContentScale.Crop)
         } else null
-        // Coil 2.x: painter.state is a Compose-observable value (not a StateFlow).
         val success = painter?.state as? AsyncImagePainter.State.Success
 
-        LaunchedEffect(success) {
-            if (success != null && BannerFrameCache.frame(cacheKey) == null) {
-                runCatching { success.result.drawable.toBitmap() }
-                    .getOrNull()
-                    ?.let {
-                        BannerFrameCache.putFrame(cacheKey, it)
-                        cached = it.asImageBitmap()
-                    }
+        LaunchedEffect(success, contentId, cacheKey) {
+            if (success == null) return@LaunchedEffect
+            val previous = BannerFrameCache.frame(cacheKey)
+            if (previous != null && (contentId == null || BannerFrameCache.hasContent(cacheKey, contentId))) {
+                cached = previous.asImageBitmap()
+                return@LaunchedEffect
             }
+            val drawable = success.result.drawable
+            val still = if (drawable is Animatable && model is ByteArray) {
+                withContext(Dispatchers.Default) { decodeBannerStill(model) }
+            } else {
+                runCatching { drawable.toBitmap() }.getOrNull()
+            } ?: return@LaunchedEffect
+            BannerFrameCache.putFrame(cacheKey, still, replace = true, contentId = contentId)
+            cached = still.asImageBitmap()
         }
 
-        // When the live painter leaves (transition started, tab left) keep the frame it was
-        // showing, so the banner freezes where it was instead of jumping back to frame 0.
+        // Only the home banner snapshots on exit. Disposing an older plugin painter
+        // must never replace the validated still of a newer revision.
         DisposableEffect(success) {
             onDispose {
                 val drawable = success?.result?.drawable
-                if (drawable is Animatable) {
+                if (contentId == null && drawable is Animatable) {
                     runCatching { drawable.toBitmap() }.getOrNull()?.let {
                         BannerFrameCache.putFrame(cacheKey, it, replace = true)
                         cached = it.asImageBitmap()

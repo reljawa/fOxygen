@@ -2,7 +2,6 @@ package frb.axeron.manager.ui.viewmodel
 
 import android.app.Application
 import android.content.Context
-import android.os.SystemClock
 import android.util.Log
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
@@ -19,7 +18,13 @@ import frb.axeron.manager.ui.util.HanziToPinyin
 import frb.axeron.server.PluginInfo
 import frb.axeron.server.PluginInstaller
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import frb.axeron.manager.ui.component.PluginBannerSource
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.Request
@@ -56,34 +61,45 @@ class PluginViewModel(application: Application) : AndroidViewModel(application) 
         prefs.edit { putInt("selected_sort", value) }
     }
 
-    val pluginList by derivedStateOf {
-        val comparator: Comparator<PluginInfo> = if (getSelectedAsc == 0) {
-            when (getSelectedSort) {
-                1 -> compareBy { it.size }
-                2 -> compareBy { it.enabled }
-                3 -> compareBy { it.hasActionScript }
-                4 -> compareBy { it.hasWebUi }
-                else -> compareBy<PluginInfo> { it.prop.name }
-            }
-        } else {
-            when (getSelectedSort) {
-                1 -> compareByDescending { it.size }
-                2 -> compareByDescending { it.enabled }
-                3 -> compareByDescending { it.hasActionScript }
-                4 -> compareByDescending { it.hasWebUi }
-                else -> compareByDescending<PluginInfo> { it.prop.name }
-            }
-        }.thenBy { it.prop.id }
-
-        plugins.filter {
-            it.prop.id.contains(search, ignoreCase = true) ||
-                    it.prop.name.contains(search, ignoreCase = true) ||
-                    HanziToPinyin.getInstance().toPinyinString(it.prop.name)
-                        .contains(search, ignoreCase = true)
-        }.sortedWith(comparator).also {
-            isRefreshing = false
-        }
+    // PluginInfo.prop reconstructs a ModuleProp via Gson. Read it once per
+    // listing, outside sorting and the main-thread search loop.
+    private class Row(val plugin: PluginInfo) {
+        private val prop = plugin.prop
+        val id = prop.id
+        val name = prop.name
+        val pinyin = HanziToPinyin.getInstance().toPinyinString(name)
+        val hasBanner = prop.banner.isNotBlank()
     }
+
+    private var rows by mutableStateOf<List<Row>>(emptyList())
+    private val sortedRows by derivedStateOf {
+        val order: Comparator<Row> = when (getSelectedSort) {
+            1 -> compareBy { it.plugin.size }
+            2 -> compareBy { it.plugin.enabled }
+            3 -> compareBy { it.plugin.hasActionScript }
+            4 -> compareBy { it.plugin.hasWebUi }
+            else -> compareBy { it.name }
+        }
+        rows.sortedWith((if (getSelectedAsc == 0) order else order.reversed()).thenBy { it.id })
+    }
+
+    val pluginList by derivedStateOf {
+        val query = search
+        sortedRows.filter {
+            query.isEmpty() || it.id.contains(query, true) || it.name.contains(query, true) ||
+                it.pinyin.contains(query, true)
+        }.map { it.plugin }
+    }
+
+    internal var banners by mutableStateOf<Map<PluginInfo, PluginBannerSource>>(emptyMap())
+        private set
+
+    private var refreshJob: Job? = null
+    private val networkGate = Semaphore(3)
+    private val noUpdate = Triple("", "", "")
+    private var updates by mutableStateOf<Map<PluginInfo, Triple<String, String, String>>>(emptyMap())
+
+    fun updateFor(plugin: PluginInfo) = updates[plugin] ?: noUpdate
 
     var plugins by mutableStateOf<List<PluginInfo>>(ArrayList())
         private set
@@ -118,51 +134,53 @@ class PluginViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun fetchModuleList() {
-        viewModelScope.launch {
+        refreshJob?.cancel()
+        refreshJob = viewModelScope.launch {
             isRefreshing = true
-
-            withContext(Dispatchers.IO) {
-                val start = SystemClock.elapsedRealtime()
-                val oldPluginList = plugins
-
-                runCatching {
-                    isNeedReignite = false
-
-                    plugins = Axeron.getPlugins()
-
-                    isNeedReignite = plugins.any { it.update }
-
-                    isNeedRefresh = false
-                }.onFailure { e ->
-                    Log.e(TAG, "fetchModuleList: ", e)
-                    isRefreshing = false
-                }
-
+            val listing = try {
                 withContext(Dispatchers.IO) {
-                    pluginEnabledCount = plugins.count {
-                        it.enabled
+                    val root = Axeron.getAxeronInfo().isRoot()
+                    val loaded = Axeron.getPlugins().map(::Row).distinctBy { it.id }
+                    val sources = loaded.filter { it.hasBanner }.associate {
+                        it.plugin to PluginBannerSource(it.plugin, root)
                     }
-                    pluginUpdateCount = plugins.count {
-                        checkUpdate(it).first.isNotEmpty()
-                    }
+                    loaded to sources
                 }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                Log.e(TAG, "Cannot fetch plugins", e)
+                isRefreshing = false
+                return@launch
+            }
+            val loaded = listing.first.map { it.plugin }
+            rows = listing.first
+            banners = listing.second
+            plugins = loaded
+            isNeedReignite = loaded.any { it.update }
+            pluginEnabledCount = loaded.count { it.enabled }
+            isNeedRefresh = false
+            isRefreshing = false
+            updates = emptyMap()
+            pluginUpdateCount = 0
 
-                val loadCost = SystemClock.elapsedRealtime() - start
-                // Banners are decoded now, not when each card first scrolls into view.
-                val loaded = plugins
-                viewModelScope.launch(Dispatchers.IO) {
-                    runCatching { prefetchPluginBanners(getApplication<Application>(), loaded) }
-                }
-                Log.i(TAG, "load cost: $loadCost, modules: $plugins")
-
-                // when both old and new is kotlin.collections.EmptyList
-                // moduleList update will don't trigger
-                delay(if (loadCost < 100) loadCost + 80 else 0)
-                if (oldPluginList === plugins) {
-                    isRefreshing = false
+            // Local results are ready. Never queue the first frame behind HTTP checks.
+            launch(Dispatchers.IO) {
+                try {
+                    prefetchPluginBanners(getApplication<Application>(), listing.second.values)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    Log.w(TAG, "Cannot prefetch banners", e)
                 }
             }
-
+            val results = loaded.map { plugin ->
+                async(Dispatchers.IO) {
+                    plugin to networkGate.withPermit { checkUpdate(plugin) }
+                }
+            }.awaitAll()
+            updates = results.filter { it.second.first.isNotEmpty() }.toMap()
+            pluginUpdateCount = updates.size
         }
     }
 
@@ -170,26 +188,18 @@ class PluginViewModel(application: Application) : AndroidViewModel(application) 
         return version.replace(Regex("[^a-zA-Z0-9.\\-_]"), "_")
     }
 
-    fun checkUpdate(pluginInfo: PluginInfo): Triple<String, String, String> {
-        val empty = Triple("", "", "")
-        if (pluginInfo.prop.updateJson.isEmpty() || pluginInfo.remove || pluginInfo.update || !pluginInfo.enabled) {
+    private fun checkUpdate(pluginInfo: PluginInfo): Triple<String, String, String> {
+        val empty = noUpdate
+        val prop = pluginInfo.prop
+        if (prop.updateJson.isEmpty() || pluginInfo.remove || pluginInfo.update || !pluginInfo.enabled) {
             return empty
         }
-        // download updateJson
-        val result = kotlin.runCatching {
-            val url = pluginInfo.prop.updateJson
-            Log.i(TAG, "checkUpdate url: $url")
-            val response = axeronApp.okhttpClient.newCall(
-                Request.Builder().url(url).build()
-            ).execute()
-            Log.d(TAG, "checkUpdate code: ${response.code}")
-            if (response.isSuccessful) {
-                response.body?.string() ?: ""
-            } else {
-                ""
-            }
+        val result = runCatching {
+            axeronApp.okhttpClient.newCall(Request.Builder().url(prop.updateJson).build())
+                .execute().use { response ->
+                    if (response.isSuccessful) response.body?.string().orEmpty() else ""
+                }
         }.getOrDefault("")
-        Log.i(TAG, "checkUpdate result: $result")
 
         if (result.isEmpty()) {
             return empty
@@ -204,7 +214,7 @@ class PluginViewModel(application: Application) : AndroidViewModel(application) 
         val versionCode = updateJson.optInt("versionCode", 0)
         val zipUrl = updateJson.optString("zipUrl", "")
         val changelog = updateJson.optString("changelog", "")
-        if (versionCode <= pluginInfo.prop.versionCode || zipUrl.isEmpty()) {
+        if (versionCode <= prop.versionCode || zipUrl.isEmpty()) {
             return empty
         }
 

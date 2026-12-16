@@ -106,7 +106,8 @@ import frb.axeron.manager.ui.theme.cardContainerColor
 import frb.axeron.manager.ui.component.AxSnackBarHost
 import frb.axeron.manager.ui.component.KeyEventBlocker
 import frb.axeron.manager.ui.component.rememberLoadingDialog
-import frb.axeron.manager.ui.component.resolveDisplayName
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import frb.axeron.manager.ui.theme.GREEN
 import frb.axeron.manager.ui.theme.ORANGE
 import frb.axeron.manager.ui.theme.RED
@@ -161,6 +162,7 @@ sealed class FlashIt : Parcelable {
 @Composable
 fun InstallDialog(
     confirm: Boolean = false,
+    names: List<String>,
     flashIt: FlashIt,
     onConfirm: (FlashIt) -> Unit,
     onDismiss: () -> Unit,
@@ -236,7 +238,7 @@ fun InstallDialog(
                                     modifier = Modifier.weight(1f)
                                 ) {
                                     Text(
-                                        text = pluginInstaller.uri.resolveDisplayName(LocalContext.current),
+                                        text = names.getOrNull(index) ?: pluginInstaller.uri.lastPathSegment.orEmpty(),
                                         style = MaterialTheme.typography.bodyLarge,
                                         maxLines = 1
                                     )
@@ -322,6 +324,9 @@ fun FlashScreen(
             if (pendingFlashIt != null) FlashingStatus.FLASHING else FlashingStatus.IDLE
     }
     val finished = runner.state is CommandRunViewModel.State.Finished
+    LaunchedEffect(finished) {
+        if (finished && flashIt is FlashIt.FlashPlugins) pluginViewModel.markNeedRefresh()
+    }
 
     var wrap by rememberSaveable { mutableStateOf(true) }
     var showOptions by remember { mutableStateOf(false) }
@@ -344,7 +349,20 @@ fun FlashScreen(
         if (finishIntent) activity?.finish()
     }
 
+    // Resolve SAF metadata once off the UI thread, even for cloud providers.
+    val zipNames by produceState<List<String>>(emptyList(), flashIt) {
+        if (flashIt is FlashIt.FlashPlugins) {
+            value = withContext(Dispatchers.IO) {
+                flashIt.installers.map { item ->
+                    runCatching { item.uri.getFileName(context) }.getOrNull()
+                        ?: item.uri.lastPathSegment ?: "unknown.zip"
+                }
+            }
+        }
+    }
+
     InstallDialog(
+        names = zipNames,
         confirm = flashing == FlashingStatus.IDLE,
         flashIt = flashIt,
         onConfirm = {
@@ -378,10 +396,9 @@ fun FlashScreen(
         runner.start { terminal ->
             val result = flashIt(
                 target,
-                // Each callback is one line of output (same as the old text view, which added
-                // the line break itself).
-                onStdout = { terminal.write(Stream.STDOUT, it + "\n") },
-                onStderr = { terminal.write(Stream.STDERR, it + "\n") }
+                // Axeron v3 streams UTF-8 chunks, not individual lines.
+                onStdout = { terminal.write(Stream.STDOUT, it) },
+                onStderr = { terminal.write(Stream.STDERR, it) }
             )
             if (result.code != 0) {
                 terminal.appendLine(Stream.NOTICE, errorSaveLog.format(result.code, result.err).trim())
@@ -400,14 +417,9 @@ fun FlashScreen(
     val reigniteLoading = rememberLoadingDialog()
 
     // What the status card shows under the state: the zips being installed, or what is reset.
-    val subtitle by produceState(initialValue = "", flashIt) {
-        value = when (flashIt) {
-            is FlashIt.FlashPlugins -> withContext(Dispatchers.IO) {
-                flashIt.installers.joinToString(", ") { it.uri.resolveDisplayName(context) }
-            }
-
-            FlashIt.FlashUninstall -> context.getString(R.string.reset_path)
-        }
+    val subtitle = when (flashIt) {
+        is FlashIt.FlashPlugins -> remember(zipNames) { zipNames.joinToString(", ") }
+        FlashIt.FlashUninstall -> stringResource(R.string.reset_path)
     }
 
     Scaffold(
@@ -571,19 +583,23 @@ fun FlashScreen(
 
 private const val COPY_MAX_LINES = 5_000
 
+// The API currently stages every URI as module.zip. Protect that shared file
+// across distinct Flash screens as well as within one multi-selection.
+private val installMutex = Mutex()
+
 suspend fun flashModulesSequentially(
     installers: List<PluginInstaller>,
     onStdout: (String) -> Unit,
     onStderr: (String) -> Unit
-): AxeronPluginService.FlashResult {
+): AxeronPluginService.FlashResult = installMutex.withLock {
     for (installer in installers) {
         flashPlugin(installer, onStdout, onStderr).apply {
             if (code != 0) {
-                return AxeronPluginService.FlashResult(code, err, showReboot)
+                return@withLock AxeronPluginService.FlashResult(code, err, showReboot)
             }
         }
     }
-    return AxeronPluginService.FlashResult(0, "", true)
+    AxeronPluginService.FlashResult(0, "", true)
 }
 
 suspend fun flashIt(

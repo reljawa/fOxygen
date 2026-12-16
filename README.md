@@ -4,6 +4,8 @@
 
 <h1 align="center">fOxygen</h1>
 
+> **Maintainer note** — I lost access to my previous GitHub account, [Youngupdatesource](https://github.com/Youngupdatesource/fOxygen). I’m continuing fOxygen in this repository. — RelJawa
+
 > **fOxygen** is a modified fork of **[AxManager](https://github.com/fahrez182/AxManager)** by **fahrez182**: a self-contained, ADB/Root-powered environment manager for Android with plugins, a WebUI, a permission manager built on the Shizuku API, and a terminal shell (axsh) that works from any terminal app.
 
 [Switch to Chinese translation 切换到中文翻译](README_cn.md) *(upstream AxManager translation, not updated for fOxygen)*
@@ -12,7 +14,7 @@
 | --- | --- |
 | App name | fOxygen |
 | Package | `com.foxygen.manager` |
-| Version | 1.4 |
+| Version | 1.5 (30001) |
 | Modes | ADB (Wireless Debugging / TCP) and Root |
 | License | Apache License 2.0 |
 
@@ -22,7 +24,7 @@ fOxygen is a fork of AxManager, which is created and maintained by [fahrez182](h
 
 - Original repository: <https://github.com/fahrez182/AxManager>
 - Original author: [fahrez182](https://github.com/fahrez182)
-- fOxygen maintainer: [Youngupdatesource (RelJawa)](https://github.com/Youngupdatesource)
+- RelJawa maintains fOxygen.
 
 > **Important:** if you redistribute or modify this project, please keep attribution to the original developer, fahrez182, and retain the [Apache License 2.0](LICENSE).
 
@@ -87,7 +89,13 @@ AxManager explores a dedicated **ADB environment** on Android: instead of being 
 
 ## 🔧 Build & Install
 
-fOxygen no longer relies on git history for versioning: the version is fixed at **1.4** (`versionCode` comes from the shared `api` manifest, currently **30000**). The application id is `com.foxygen.manager`; the Kotlin namespace stays `frb.axeron.manager` for compatibility with the upstream API.
+The manager is **1.5** (Android version code **30001**). Axeron API **3.0.0** stays at **30000**. The package remains `com.foxygen.manager`. Keep the original signing key for in-place upgrades.
+
+### Changes in 1.5
+
+- Plugin cards retain the previous still during a banner update. Each list refresh checks visible images by content, with separate ADB and root caches. Remote requests revalidate the URL. Plugin images over 16 MiB are skipped.
+- The installer stages a ZIP before replacing the old plugin, handles default permissions in native code, and keeps a shell fallback. A handled failure restores managed directories. External changes by a customization script cannot be rolled back.
+- Run `python3 tools/test_plugin_install.py` with Python 3, a C++17 compiler and unzip on Linux to check the installer. Restart the server after upgrading so it refreshes its scripts.
 
 ### Requirements
 - JDK 21
@@ -98,7 +106,8 @@ fOxygen no longer relies on git history for versioning: the version is fixed at 
 ### Build locally
 
 ```bash
-git clone --recursive https://github.com/Youngupdatesource/fOxygen.git
+# Replace YOUR_ACCOUNT with the owner of this fork.
+git clone --recursive https://github.com/YOUR_ACCOUNT/fOxygen.git
 cd fOxygen
 ```
 
@@ -115,10 +124,12 @@ signing.keyPassword=your-key-password
 Then build:
 
 ```bash
-./gradlew :manager:assembleRelease
+./gradlew :manager:assembleRelease -PfoxygenRepo=YOUR_ACCOUNT/fOxygen
 ```
 
-The APK is written to `manager/build/outputs/apk/release/` as `fOxygen_v1.4_<versionCode>-release_<timestamp>.apk`. Use `:manager:assembleDebug` for a debug build.
+The APK is written to `manager/build/outputs/apk/release/` as `fOxygen_v1.5_30001-<abi>-release_<timestamp>.apk`. Use `:manager:assembleDebug` for a debug build.
+
+The default APK contains both ARM ABIs. Add `-PfoxygenAbi=arm64-v8a` or `-PfoxygenAbi=armeabi-v7a` for a smaller device-specific build. Actions sets the repository automatically through `GITHUB_REPOSITORY`. Local builds without a repository leave the GitHub update check and fork links disabled.
 
 > Release builds strip `android.util.Log` calls through R8 rules. Use a debug build when you need to read the app or server logs.
 
@@ -141,7 +152,7 @@ You can build entirely on GitHub, even from a phone, with the workflow in `.gith
 3. Run the workflow:
 
    ```bash
-   gh workflow run build.yml -f build_type=Release
+   gh workflow run build.yml -f build_type=Release -f abi=universal
    gh run watch
    ```
 
@@ -153,12 +164,12 @@ You can build entirely on GitHub, even from a phone, with the workflow in `.gith
    gh run download <run-id> -n fOxygen-build-log
    ```
 
-If the signing secrets are missing or invalid, the workflow generates a temporary random key and prints a warning. Android requires every APK to be signed, but an APK signed with a random key cannot update an existing install, so uninstall the old build first.
+If the signing secrets are missing or invalid, the workflow generates a temporary random key and prints a warning. Android requires every APK to be signed, but an APK signed with a random key cannot update an existing install, so use a separate test device or emulator for those builds.
 
 ### Publish a release
 
 ```bash
-gh workflow run build.yml -f build_type=Release -f publish=true -f tag=v1.4
+gh workflow run build.yml -f build_type=Release -f abi=universal -f publish=true -f tag=v1.5
 ```
 
 Publishing requires valid signing secrets (the workflow refuses to publish an APK signed with a random key). It attaches the APK and its SHA-256 checksum to a GitHub release.

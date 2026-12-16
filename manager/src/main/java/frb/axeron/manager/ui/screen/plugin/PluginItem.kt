@@ -71,15 +71,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
 import frb.axeron.manager.ui.component.CachedBannerImage
-import frb.axeron.manager.ui.component.PluginBannerBytes
-import frb.axeron.manager.ui.component.pluginBannerKey
-import frb.axeron.manager.ui.component.loadPluginBannerBytes
 import frb.axeron.manager.ui.component.StartupMotion
 import frb.axeron.manager.ui.component.hasBannerFrame
 import frb.axeron.manager.ui.navigation.navigateOnce
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import androidx.compose.runtime.produceState
+import androidx.compose.runtime.LaunchedEffect
 import coil.request.ImageRequest
 import com.ramcosta.composedestinations.generated.destinations.ExecutePluginActionScreenDestination
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
@@ -122,6 +119,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import frb.axeron.manager.ui.component.PluginBannerSource
 import frb.axeron.manager.ui.component.loadPluginBannerBitmap
 import frb.axeron.manager.ui.component.readShortcutBitmap
 import androidx.compose.foundation.shape.CircleShape
@@ -132,22 +130,24 @@ import frb.axeron.manager.ui.theme.cardContainerColor
 private enum class ShortcutIconSource { DEFAULT, BANNER, CUSTOM }
 
 @Composable
-fun PluginConfig(
+private fun PluginConfig(
     showDialog: Boolean,
     plugin: PluginInfo,
+    source: PluginBannerSource?,
     onDismissRequest: () -> Unit
 ) {
     if (!showDialog) return
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    var name by remember(plugin.prop.id) { mutableStateOf(plugin.prop.name) }
-    var iconBitmap by remember(plugin.prop.id) { mutableStateOf<Bitmap?>(null) }
-    var iconSource by remember(plugin.prop.id) { mutableStateOf(ShortcutIconSource.DEFAULT) }
-    var loading by remember(plugin.prop.id) { mutableStateOf(false) }
-    val alreadyPinned = remember(plugin.prop.id) {
+    val prop = remember(plugin) { plugin.prop }
+    var name by remember(prop.id) { mutableStateOf(prop.name) }
+    var iconBitmap by remember(prop.id) { mutableStateOf<Bitmap?>(null) }
+    var iconSource by remember(prop.id) { mutableStateOf(ShortcutIconSource.DEFAULT) }
+    var loading by remember(prop.id) { mutableStateOf(false) }
+    val alreadyPinned = remember(prop.id) {
         context.getSystemService(ShortcutManager::class.java)
-            ?.pinnedShortcuts?.any { it.id == plugin.prop.id } == true
+            ?.pinnedShortcuts?.any { it.id == prop.id } == true
     }
     val imageFailed = stringResource(R.string.shortcut_image_failed)
     val bannerUnavailable = stringResource(R.string.shortcut_banner_unavailable)
@@ -256,11 +256,11 @@ fun PluginConfig(
                     )
                     FilterChip(
                         selected = iconSource == ShortcutIconSource.BANNER,
-                        enabled = plugin.prop.banner.isNotEmpty(),
+                        enabled = source != null,
                         onClick = {
                             scope.launch {
                                 loading = true
-                                val bitmap = loadPluginBannerBitmap(context, plugin)
+                                val bitmap = source?.let { loadPluginBannerBitmap(it) }
                                 loading = false
                                 if (bitmap != null) {
                                     iconBitmap = bitmap
@@ -333,11 +333,14 @@ fun PluginItem(
     expanded: Boolean,
     onExpandToggle: () -> Unit,
 ) {
+    val prop = remember(plugin) { plugin.prop }
     var showExtraSetDialog by remember { mutableStateOf(false) }
 
+    val source = viewModel.banners[plugin]
     PluginConfig(
         showExtraSetDialog,
-        plugin
+        plugin,
+        source
     ) {
         showExtraSetDialog = false
     }
@@ -379,9 +382,8 @@ fun PluginItem(
             val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
             val useBanner = prefs.getBoolean("use_banner", true)
 
-            if (useBanner && plugin.prop.banner.isNotEmpty()) {
+            if (useBanner && source != null) {
                 val colorScheme = MaterialTheme.colorScheme
-                val context = LocalContext.current
                 val fadeColor = colorScheme.surfaceVariant
                 val alpha = 0.5f
 
@@ -390,41 +392,23 @@ fun PluginItem(
                         .matchParentSize(),
                     contentAlignment = Alignment.Center
                 ) {
-                    val isRemote = plugin.prop.banner.startsWith("http", true)
-                    val bannerKey = pluginBannerKey(plugin)
-                    // Baca file banner sekali, di luar main thread, dan simpan di memori proses.
-                    // Sebelumnya dibaca lewat Binder di main thread setiap item masuk komposisi.
-                    // Selama animasi masuk app belum selesai dan frame diam banner sudah ada,
-                    // file/GIF belum disentuh: frame diam cukup, banner bergerak menyusul.
-                    val settled = StartupMotion.settled
-                    val wantLive = settled || !hasBannerFrame(bannerKey)
-                    val bannerData by produceState<Any?>(
-                        initialValue = when {
-                            !wantLive -> null
-                            isRemote -> plugin.prop.banner
-                            else -> PluginBannerBytes.get(bannerKey)
-                        },
-                        bannerKey,
-                        wantLive
-                    ) {
-                        if (!wantLive) {
-                            value = null
-                        } else if (isRemote) {
-                            value = plugin.prop.banner
-                        } else if (value == null) {
-                            value = loadPluginBannerBytes(plugin)
+                    // The old request remains visible until replacement bytes arrive.
+                    // The painter then holds the last successful still until decode succeeds.
+                    val slot = source.slot
+                    var data by remember(slot) { mutableStateOf(source.cached()) }
+                    val needsFirstFrame = remember(slot) { !hasBannerFrame(slot) }
+                    val wantLive = StartupMotion.settled || needsFirstFrame
+                    LaunchedEffect(source, wantLive) {
+                        if (wantLive) source.load()?.let { next ->
+                            if (next.digest != data?.digest) data = next
                         }
                     }
                     CachedBannerImage(
-                        cacheKey = bannerKey,
-                        model = bannerData,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .fillMaxHeight()
-                            .graphicsLayer {
-                                this.alpha = 0.6f
-                            },
-                        alpha = 0.30f
+                        cacheKey = slot,
+                        model = data?.bytes,
+                        contentId = data?.digest,
+                        modifier = Modifier.fillMaxWidth().fillMaxHeight(),
+                        alpha = 0.18f
                     )
                     Box(
                         modifier = Modifier
@@ -563,7 +547,7 @@ fun PluginItem(
                             Spacer(modifier = Modifier.height(8.dp))
 
                             Text(
-                                text = plugin.prop.name,
+                                text = prop.name,
                                 fontSize = MaterialTheme.typography.titleMedium.fontSize,
                                 fontWeight = FontWeight.SemiBold,
                                 lineHeight = MaterialTheme.typography.bodySmall.lineHeight,
@@ -571,7 +555,7 @@ fun PluginItem(
                             )
 
                             Text(
-                                text = "$pluginVersion: ${plugin.prop.version}",
+                                text = "$pluginVersion: ${prop.version}",
                                 fontSize = MaterialTheme.typography.bodySmall.fontSize,
                                 lineHeight = MaterialTheme.typography.bodySmall.lineHeight,
                                 fontFamily = MaterialTheme.typography.bodySmall.fontFamily,
@@ -579,7 +563,7 @@ fun PluginItem(
                             )
 
                             Text(
-                                text = "$pluginAuthor: ${plugin.prop.author}",
+                                text = "$pluginAuthor: ${prop.author}",
                                 fontSize = MaterialTheme.typography.bodySmall.fontSize,
                                 lineHeight = MaterialTheme.typography.bodySmall.lineHeight,
                                 fontFamily = MaterialTheme.typography.bodySmall.fontFamily,
@@ -593,7 +577,7 @@ fun PluginItem(
                             ) {
                                 Column {
                                     Text(
-                                        text = "$pluginId: ${plugin.prop.id}",
+                                        text = "$pluginId: ${prop.id}",
                                         fontSize = MaterialTheme.typography.bodySmall.fontSize,
                                         lineHeight = MaterialTheme.typography.bodySmall.lineHeight,
                                         fontFamily = MaterialTheme.typography.bodySmall.fontFamily,
@@ -601,7 +585,7 @@ fun PluginItem(
                                     )
 
                                     Text(
-                                        text = "$pluginVersionCode: ${plugin.prop.versionCode}",
+                                        text = "$pluginVersionCode: ${prop.versionCode}",
                                         fontSize = MaterialTheme.typography.bodySmall.fontSize,
                                         lineHeight = MaterialTheme.typography.bodySmall.lineHeight,
                                         fontFamily = MaterialTheme.typography.bodySmall.fontFamily,
@@ -609,7 +593,7 @@ fun PluginItem(
                                     )
 
                                     Text(
-                                        text = "$pluginAxeronSupport: ${plugin.prop.axeronPlugin}",
+                                        text = "$pluginAxeronSupport: ${prop.axeronPlugin}",
                                         fontSize = MaterialTheme.typography.bodySmall.fontSize,
                                         lineHeight = MaterialTheme.typography.bodySmall.lineHeight,
                                         fontFamily = MaterialTheme.typography.bodySmall.fontFamily,
@@ -617,7 +601,7 @@ fun PluginItem(
                                     )
 
                                     Text(
-                                        text = if (plugin.prop.updateJson.isNotEmpty()) "$pluginUpdateJson: ${plugin.prop.updateJson}" else "$pluginUpdateJson: $pluginUpdateJsonEmpty",
+                                        text = if (prop.updateJson.isNotEmpty()) "$pluginUpdateJson: ${prop.updateJson}" else "$pluginUpdateJson: $pluginUpdateJsonEmpty",
                                         fontSize = MaterialTheme.typography.bodySmall.fontSize,
                                         lineHeight = MaterialTheme.typography.bodySmall.lineHeight,
                                         fontFamily = MaterialTheme.typography.bodySmall.fontFamily,
@@ -647,7 +631,7 @@ fun PluginItem(
                     Spacer(modifier = Modifier.height(12.dp))
 
                     PluginDescription(
-                        text = plugin.prop.description,
+                        text = prop.description,
                         expanded = expanded
                     )
 

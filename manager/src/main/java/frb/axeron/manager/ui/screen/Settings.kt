@@ -85,6 +85,7 @@ import frb.axeron.manager.ui.util.LocalTabScrollStates
 import frb.axeron.manager.ui.util.LocalCapsuleInset
 import frb.axeron.adb.util.AdbEnvironment
 import frb.axeron.api.Axeron
+import frb.axeron.manager.BuildConfig
 import frb.axeron.manager.R
 import frb.axeron.manager.data.SettingsAccess
 import frb.axeron.manager.ui.theme.axScrollTopAppBarColors
@@ -415,7 +416,8 @@ fun DeveloperInfo(
     onDismissRequest: () -> Unit
 ) {
     val uriHandler = LocalUriHandler.current
-    val githubUrl = "https://github.com/Youngupdatesource"
+    val owner = BuildConfig.FORK_REPO.substringBefore('/')
+    val githubUrl = "https://github.com/$owner"
     val telegramUrl = "https://t.me/Youngupdatesource"
     val sociabuzzUrl = "https://sociabuzz.com/reljawa/tribe"
 
@@ -455,7 +457,7 @@ fun DeveloperInfo(
                 Spacer(modifier = Modifier.height(16.dp))
 
                 Text(
-                    text = "Youngupdatesource (RelJawa)",
+                    text = if (owner.isBlank()) "RelJawa" else "$owner (RelJawa)",
                     fontSize = 20.sp,
                     fontWeight = FontWeight.Bold
                 )
@@ -484,6 +486,7 @@ fun DeveloperInfo(
                 ) {
                     // Tombol GitHub
                     FilledTonalButton(
+                        enabled = owner.isNotBlank(),
                         onClick = { uriHandler.openUri(githubUrl) },
                         modifier = Modifier.height(38.dp)
                     ) {
