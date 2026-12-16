@@ -282,7 +282,9 @@ install_plugin() {
   ax_new_plugin=0
   ax_new_flags=0
   ax_work=$(mktemp -d "$AXERONDIR/.install.XXXXXXXX") || exit 1
-  trap 'ax_install_cleanup; exit 1' EXIT
+  # Only the parent owns rollback. Preserve the failure code for the UI,
+  # and treat an unexpected parent exit before commit as a failure.
+  trap 'ax_rc=$?; ax_install_cleanup; [ "$ax_rc" -ne 0 ] || ax_rc=1; exit "$ax_rc"' EXIT
   trap 'exit 1' HUP INT TERM
   TMPDIR="$ax_work/tmp"
   local stage="$ax_work/new" cr line
@@ -340,16 +342,28 @@ install_plugin() {
   mv "$stage" "$ax_target" || abort "! Cannot install plugin"
   ax_new_plugin=1
   if [ -f "$MODPATH/customize.sh" ]; then
-    if grep -q '^ASH_STANDALONE=1$' "$MODPATH/customize.sh"; then
-      ASH_STANDALONE=1
-      export ASH_STANDALONE
-      (set -o standalone) 2>/dev/null && set -o standalone
+    # Source in a subshell so plugins keep the installer helpers/variables,
+    # but their exit, traps and shell options cannot skip parent finalization.
+    local custom_status
+    (
+      trap - EXIT HUP INT TERM
+      if grep -q '^ASH_STANDALONE=1$' "$MODPATH/customize.sh"; then
+        ASH_STANDALONE=1
+        export ASH_STANDALONE
+        (set -o standalone) 2>/dev/null && set -o standalone
+      fi
+      . "$MODPATH/customize.sh"
+    )
+    custom_status=$?
+    if [ "$custom_status" -ne 0 ]; then
+      ui_print "! customize.sh failed (exit $custom_status)"
+      exit "$custom_status"
     fi
-    . "$MODPATH/customize.sh"
   fi
   cd / || abort "! Cannot leave temporary directory"
-  [ -f "$ax_target/module.prop" ] && [ ! -L "$ax_target/module.prop" ] ||
-    abort "! Missing installed module.prop"
+  [ ! -L "$ax_target" ] && [ -f "$ax_target/module.prop" ] &&
+    [ ! -L "$ax_target/module.prop" ] && [ -s "$ax_target/module.prop" ] ||
+    abort "! Missing or invalid installed module.prop"
   rm -rf "$ax_target/system/placeholder" "$ax_target/customize.sh" \
     "$ax_target/README.md" "$ax_target"/.git*
   if [ -d "$ax_flags" ]; then
