@@ -3,12 +3,13 @@
 package frb.axeron.manager.ui
 
 import android.content.Context
-import androidx.lifecycle.Lifecycle
-import com.ramcosta.composedestinations.spec.Direction
-import frb.axeron.manager.ui.navigation.LatestChoice
-import frb.axeron.manager.ui.navigation.LocalSettingsOpen
 import frb.axeron.manager.ui.navigation.LocalTabPreview
-import frb.axeron.manager.ui.navigation.navigateOnce
+import frb.axeron.manager.ui.navigation.PillMotion
+import frb.axeron.manager.ui.navigation.TabAction
+import frb.axeron.manager.ui.navigation.TransitionTiming
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.ui.MotionDurationScale
+import androidx.navigation.NavController
 import android.content.Intent
 import android.net.Uri
 import android.os.Handler
@@ -28,7 +29,10 @@ import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.animation.AnimatedContentTransitionScope
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.Canvas
+import androidx.compose.ui.graphics.ColorFilter
+import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.semantics.Role
 import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.ExitTransition
 import androidx.compose.animation.core.spring
@@ -42,7 +46,7 @@ import androidx.compose.animation.slideOutHorizontally
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
@@ -54,11 +58,9 @@ import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.animation.core.Spring
-import androidx.compose.animation.core.animateDpAsState
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Stable
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.TransformOrigin
@@ -83,9 +85,6 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.text.rememberTextMeasurer
 import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.util.lerp
-import kotlin.math.floor
-import kotlin.math.min
-import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animate
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.draggable
@@ -106,8 +105,6 @@ import androidx.compose.foundation.gestures.detectDragGesturesAfterLongPress
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import kotlinx.coroutines.Job
-import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.withContext
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.math.max
@@ -127,7 +124,6 @@ import androidx.compose.material3.Badge
 import androidx.compose.material3.BadgedBox
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationBar
 import androidx.compose.material3.NavigationBarItem
@@ -137,7 +133,6 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
-import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -155,7 +150,6 @@ import androidx.core.content.pm.ShortcutManagerCompat
 import androidx.core.graphics.drawable.IconCompat
 import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.NavBackStackEntry
-import androidx.navigation.NavHostController
 import androidx.navigation.compose.currentBackStackEntryAsState
 import androidx.navigation.compose.rememberNavController
 import com.ramcosta.composedestinations.DestinationsNavHost
@@ -170,7 +164,6 @@ import com.ramcosta.composedestinations.generated.destinations.QuickShellScreenD
 import com.ramcosta.composedestinations.generated.destinations.SettingsEditorScreenDestination
 import com.ramcosta.composedestinations.navigation.DestinationsNavigator
 import com.ramcosta.composedestinations.navigation.dependency
-import com.ramcosta.composedestinations.utils.isRouteOnBackStackAsState
 import com.ramcosta.composedestinations.utils.rememberDestinationsNavigator
 import frb.axeron.manager.R
 import frb.axeron.manager.ui.navigation.BottomBarDestination
@@ -301,18 +294,13 @@ class AxActivity : ComponentActivity() {
         Log.i("AxActivity", "onNewIntent")
     }
 
-    private data class Choice(
-        val origin: NavBackStackEntry,
-        val direction: Direction,
-        val tab: BottomBarDestination? = null
-    )
-
     @Composable
     fun MainScreen(settingsViewModel: SettingsViewModel) {
         val snackBarHostState = remember { SnackbarHostState() }
         val navController = rememberNavController()
         val navigator = navController.rememberDestinationsNavigator()
-        val currentDestination = navController.currentBackStackEntryAsState().value?.destination
+        val currentEntry = navController.currentBackStackEntryAsState().value
+        val currentDestination = currentEntry?.destination
 
         val activateViewModel: ActivateViewModel = viewModel<ActivateViewModel>()
 
@@ -398,8 +386,16 @@ class AxActivity : ComponentActivity() {
             BottomBarDestination.entries.map { it.direction.route }.toSet()
         }
         val swipe = remember { TabSwipeState() }
+        // Observe real destination changes, including Back. Timing is purely visual.
+        DisposableEffect(navController) {
+            val listener = NavController.OnDestinationChangedListener { _, _, _ ->
+                swipe.timing.started(SystemClock.uptimeMillis())
+            }
+            navController.addOnDestinationChangedListener(listener)
+            onDispose { navController.removeOnDestinationChangedListener(listener) }
+        }
         val navTransitions = remember(bottomBarRoutes) {
-            createNavTransitions(bottomBarRoutes) { swipe.skipNavTransition }
+            createNavTransitions(bottomBarRoutes, swipe.timing) { swipe.skipNavTransition }
         }
 
         // Urutan tab yang sedang tampil di bottom bar (tab needAxeron disembunyikan saat server mati).
@@ -407,6 +403,19 @@ class AxActivity : ComponentActivity() {
             BottomBarDestination.entries.filter { running || !it.needAxeron }
         }
         val currentTabIndex = swipeTabs.indexOfFirst { it.direction.route == currentDestination?.route }
+
+        // One navigation observation for the entire bar. Only look up the
+        // underlying tab when the user has actually entered a sub-screen.
+        val selectedIndex = remember(currentEntry, swipeTabs) {
+            if (currentTabIndex >= 0 || currentEntry == null) currentTabIndex
+            else {
+                val parent = navController.previousBackStackEntry?.destination?.route
+                val direct = swipeTabs.indexOfFirst { it.direction.route == parent }
+                if (direct >= 0) direct else swipeTabs.indexOfFirst {
+                    runCatching { navController.getBackStackEntry(it.direction.route) }.isSuccess
+                }
+            }
+        }
 
         val showBottomBar = when (currentDestination?.route) {
             ActivateScreenDestination.route -> false // Hide for Activate
@@ -476,43 +485,25 @@ class AxActivity : ComponentActivity() {
         val blockTouches by remember {
             derivedStateOf { swipe.hold != null || swipe.offsetPx != 0f || swipe.settling }
         }
-        val choices = remember(navController) { LatestChoice<Choice>() }
-        val availableTabs = rememberUpdatedState(swipeTabs)
-        val requestTab = remember(navController) {
-            { tab: BottomBarDestination ->
+        val requestTab: (BottomBarDestination) -> Unit = remember(navController, swipeTabs) {
+            onTap@{ tab ->
+                val index = swipeTabs.indexOf(tab)
+                if (index < 0) return@onTap
                 StartupMotion.finishNow()
                 swipe.interruptDrag()
-                navController.currentBackStackEntry?.let { choices.offer(Choice(it, tab.direction, tab)) }
-                Unit
-            }
-        }
-        val openSetting = remember(navController) {
-            { direction: Direction ->
-                val entry = navController.currentBackStackEntry
-                if (entry?.destination?.route == BottomBarDestination.Settings.direction.route &&
-                    !swipe.handingOff && swipe.offsetPx == 0f
-                ) choices.offer(Choice(entry, direction))
-            }
-        }
-        LaunchedEffect(choices) {
-            choices.consume(
-                frame = { withFrameNanos { } },
-                ready = { choice ->
-                    !swipe.handingOff && (choice.origin !== navController.currentBackStackEntry ||
-                        choice.origin.lifecycle.currentState == Lifecycle.State.RESUMED)
+                // Read the live stack inside the click. Compose can still be drawing
+                // the previous destination, even for several taps in one frame.
+                val current = navController.currentDestination?.route
+                val parent = if (current in bottomBarRoutes) null else {
+                    val previous = navController.previousBackStackEntry?.destination?.route
+                    if (previous in bottomBarRoutes) previous else runCatching {
+                        navController.getBackStackEntry(tab.direction.route).destination.route
+                    }.getOrNull()
                 }
-            ) { choice ->
-                // Back, deep links and server disconnection supersede stale taps.
-                if (choice.origin !== navController.currentBackStackEntry || swipe.scrubbing ||
-                    swipe.offsetPx != 0f || swipe.settling) return@consume
-                val tab = choice.tab
-                if (tab == null) {
-                    navigator.navigateOnce(choice.direction)
-                } else if (tab in availableTabs.value && choice.origin.destination.route != tab.direction.route) {
-                    val stacked = availableTabs.value.none { it.direction.route == choice.origin.destination.route } &&
-                        runCatching { navController.getBackStackEntry(tab.direction.route) }.isSuccess
-                    if (stacked) navigator.popBackStack(tab.direction, false)
-                    else navigator.navigate(tab.direction) {
+                when (swipe.pill.tap(index, tab.direction.route, current, parent)) {
+                    TabAction.Reselect -> Unit // tap feedback without duplicating the screen
+                    TabAction.ReturnToTab -> navigator.popBackStack(tab.direction, false)
+                    TabAction.SwitchTab -> navigator.navigate(tab.direction) {
                         popUpTo(NavGraphs.root) { saveState = true }
                         launchSingleTop = true
                         restoreState = true
@@ -529,7 +520,6 @@ class AxActivity : ComponentActivity() {
                 contentWindowInsets = WindowInsets()
             ) { innerPadding ->
                 CompositionLocalProvider(
-                    LocalSettingsOpen provides openSetting,
                     LocalBannerAnimationAllowed provides !blockTouches,
                     LocalSnackbarHost provides snackBarHostState,
                     LocalCapsuleInset provides capsuleInset,
@@ -633,7 +623,7 @@ class AxActivity : ComponentActivity() {
                     .riseIn(index = 0, distance = 96.dp)
             ) {
                 BottomBar(
-                    navController,
+                    selectedIndex,
                     requestTab,
                     swipeTabs,
                     pluginViewModel.pluginUpdateCount,
@@ -669,14 +659,21 @@ class AxActivity : ComponentActivity() {
      */
     private fun createNavTransitions(
         bottomBarRoutes: Set<String>,
+        timing: TransitionTiming,
         skip: () -> Boolean
     ): NavHostAnimatedDestinationStyle {
+        fun quick() = timing.quick(SystemClock.uptimeMillis())
         fun tabIndex(route: String?): Int =
             BottomBarDestination.entries.indexOfFirst { it.direction.route == route }
 
         return object : NavHostAnimatedDestinationStyle() {
             override val enterTransition: AnimatedContentTransitionScope<NavBackStackEntry>.() -> EnterTransition = enter@{
                 if (skip()) return@enter EnterTransition.None
+                if (quick()) {
+                    val direction = if (tabIndex(targetState.destination.route) >= 0 &&
+                        tabIndex(targetState.destination.route) < tabIndex(initialState.destination.route)) -1 else 1
+                    return@enter slideInHorizontally(tween(110)) { direction * it / 8 } + fadeIn(tween(80))
+                }
                 val targetRoute = targetState.destination.route
                 if (targetRoute !in bottomBarRoutes) {
                     slideInHorizontally(tween(210), initialOffsetX = { it })
@@ -695,6 +692,7 @@ class AxActivity : ComponentActivity() {
 
             override val exitTransition: AnimatedContentTransitionScope<NavBackStackEntry>.() -> ExitTransition = exit@{
                 if (skip()) return@exit ExitTransition.None
+                if (quick()) return@exit fadeOut(tween(80))
                 val initialRoute = initialState.destination.route
                 val targetRoute = targetState.destination.route
                 if (initialRoute in bottomBarRoutes && targetRoute !in bottomBarRoutes) {
@@ -716,6 +714,7 @@ class AxActivity : ComponentActivity() {
 
             override val popEnterTransition: AnimatedContentTransitionScope<NavBackStackEntry>.() -> EnterTransition = popEnter@{
                 if (skip()) return@popEnter EnterTransition.None
+                if (quick()) return@popEnter slideInHorizontally(tween(110)) { -it / 8 } + fadeIn(tween(80))
                 if (targetState.destination.route in bottomBarRoutes) {
                     slideInHorizontally(tween(185)) { -it / 4 } + fadeIn(tween(160))
                 } else {
@@ -725,6 +724,7 @@ class AxActivity : ComponentActivity() {
 
             override val popExitTransition: AnimatedContentTransitionScope<NavBackStackEntry>.() -> ExitTransition = popExit@{
                 if (skip()) return@popExit ExitTransition.None
+                if (quick()) return@popExit fadeOut(tween(80))
                 if (initialState.destination.route !in bottomBarRoutes) {
                     scaleOut(tween(185), targetScale = 0.94f) + fadeOut(tween(155))
                 } else {
@@ -736,7 +736,7 @@ class AxActivity : ComponentActivity() {
 
     @Composable
     private fun BottomBar(
-        navController: NavHostController,
+        selectedIndex: Int,
         goTo: (BottomBarDestination) -> Unit,
         tabs: List<BottomBarDestination>,
         moduleUpdateCount: Int,
@@ -766,65 +766,33 @@ class AxActivity : ComponentActivity() {
                 contentColor = MaterialTheme.colorScheme.onSurfaceVariant,
                 shadowElevation = CapsuleShadow
             ) {
-                // key(): state tiap tab tetap stabil saat tab muncul/hilang (server hidup/mati).
-                val selectedStates = tabs.map { tab ->
-                    key(tab) { navController.isRouteOnBackStackAsState(tab.direction) }
+                val maxIdx = tabs.lastIndex.toFloat()
+                // Back, intents, service mode changes and screen restoration can
+                // move the selected tab without a pill click.
+                LaunchedEffect(selectedIndex, tabs) {
+                    swipe.align(selectedIndex, tabs.size)
                 }
-                val selectedIndex = selectedStates.indexOfFirst { it.value }
-                val maxIdx = (tabs.size - 1).coerceAtLeast(0).toFloat()
-
-                // Posisi indikator = indeks tab (0f..n-1f) + progres geser jari. Spring dipakai saat
-                // tab berganti lewat tap; saat digeser/di-hold indikator langsung mengikuti jari.
-                // Dibaca di fase layout/draw, tanpa recomposition per frame.
-                LaunchedEffect(selectedIndex, swipe.scrubbing, swipe.hold, tabs) {
-                    if (swipe.scrubbing || swipe.hold != null) return@LaunchedEffect
-                    swipe.releasePosition?.let {
-                        swipe.releasePosition = null
-                        swipe.pill.snapTo(it.coerceIn(0f, maxIdx))
-                    }
-                    if (selectedIndex < 0) return@LaunchedEffect
-                    val to = selectedIndex.toFloat()
-                    val from = swipe.pill.value
-                    if (to == from) return@LaunchedEffect
-                    val restingAtTab = from == floor(from)
-                    if (restingAtTab && abs(to - from) >= 1f && !swipe.scrubbing && swipe.offsetPx == 0f) {
-                        // Pindah lewat tap: hanya tab asal (menyempit) dan tab tujuan (melebar)
-                        // yang berubah; tab yang "dilewati" tidak ikut melebar, tidak ikut
-                        // disorot, dan labelnya tidak digambar. Jauh lebih ringan di perangkat
-                        // low-end daripada meluncur melewati tiap ikon.
-                        swipe.tapFrom = from.toInt()
-                        swipe.tapTo = selectedIndex
-                        try {
-                            swipe.pill.animateTo(
-                                targetValue = to,
-                                animationSpec = spring(
-                                    dampingRatio = Spring.DampingRatioNoBouncy,
-                                    stiffness = 850f, visibilityThreshold = 0.005f
-                                )
-                            )
-                        } finally {
-                            swipe.tapFrom = -1
-                            swipe.tapTo = -1
+                // A single frame loop survives target changes. It sleeps at rest
+                // and never consumes, delays, or dispatches navigation events.
+                LaunchedEffect(swipe) {
+                    val scale = coroutineContext[MotionDurationScale]
+                    while (true) {
+                        snapshotFlow { swipe.pill.running }.first { it }
+                        var previous = System.nanoTime()
+                        while (swipe.pill.running) {
+                            withFrameNanos { now ->
+                                val dt = (now - previous).coerceAtLeast(0L) * 1e-9f
+                                previous = now
+                                swipe.pill.advance(dt, scale?.scaleFactor ?: 1f)
+                            }
                         }
-                    } else {
-                        swipe.pill.animateTo(
-                            targetValue = to,
-                            animationSpec = spring(
-                                dampingRatio = Spring.DampingRatioNoBouncy,
-                                stiffness = 850f, visibilityThreshold = 0.005f
-                            )
-                        )
                     }
                 }
-                // Digeser/di-hold: ikon di bawah indikator ikut disorot (preview nyambung).
-                // Tap: sorotan langsung pindah ke tujuan, tanpa menyorot ikon yang dilewati.
                 val highlighted by remember(selectedIndex, maxIdx) {
                     derivedStateOf {
-                        when {
-                            selectedIndex < 0 -> -1
-                            swipe.isTapping -> swipe.tapTo
-                            else -> swipe.position(maxIdx).roundToInt()
-                        }
+                        if (selectedIndex >= 0 && (swipe.scrubbing || swipe.offsetPx != 0f))
+                            swipe.position(maxIdx).roundToInt()
+                        else selectedIndex
                     }
                 }
                 val haptic = LocalHapticFeedback.current
@@ -872,17 +840,16 @@ class AxActivity : ComponentActivity() {
                 val scrubIndexAt: (Float) -> Float = { x ->
                     metrics.pAtX(x, swipe, maxIdx)
                 }
-                // Only the selectedIndex effect animates a released pill. A
-                // release used to launch a second spring racing that effect.
+                // Release from the position already under the finger.
                 val finishScrub: () -> Unit = {
                     val list = tabsNow.value
                     val idx = swipe.scrubPos.roundToInt().coerceIn(0, list.lastIndex.coerceAtLeast(0))
-                    swipe.releasePosition = swipe.scrubPos
+                    swipe.pill.place(swipe.scrubPos, idx)
                     swipe.scrubbing = false
                     if (idx != selectedNow.value) list.getOrNull(idx)?.let(goTo)
                 }
                 val cancelScrub: () -> Unit = {
-                    swipe.releasePosition = swipe.scrubPos
+                    swipe.pill.place(swipe.scrubPos, selectedNow.value.coerceAtLeast(0))
                     swipe.scrubbing = false
                 }
 
@@ -990,6 +957,7 @@ class AxActivity : ComponentActivity() {
                                 destination = destination,
                                 label = labels[index],
                                 selected = index == highlighted,
+                                press = { swipe.pill.press(index) },
                                 badgeCount = if (destination == BottomBarDestination.Plugin) moduleUpdateCount else 0,
                                 contentAlpha = { isSelected ->
                                     if (isSelected) lerp(CapsuleIdleContentAlpha, CapsuleSelectedAlpha, activeAmount)
@@ -1024,24 +992,21 @@ class AxActivity : ComponentActivity() {
         destination: BottomBarDestination,
         label: String,
         selected: Boolean,
+        press: () -> Float,
         badgeCount: Int,
         contentAlpha: (selected: Boolean) -> Float,
         widthPx: () -> Int,
         expansion: () -> Float,
         onClick: () -> Unit
     ) {
-        // Crossfade already interpolates the two tinted icons. Keep its
-        // colours stable so an extra colour animation cannot recompose the item.
-        // "Pop" kecil pada ikon yang baru dipilih.
-        val pop by animateFloatAsState(
-            targetValue = if (selected) 1.12f else 1f,
-            animationSpec = spring(
-                dampingRatio = Spring.DampingRatioMediumBouncy,
-                stiffness = Spring.StiffnessMedium
-            ),
-            label = "capsuleItemPop"
-        )
+        // Reuse the indicator weights to blend the icons on one canvas.
+        // Never start an independent Crossfade transition on every retarget.
         val labelColor = MaterialTheme.colorScheme.onSecondaryContainer
+        val idleColor = MaterialTheme.colorScheme.onSurfaceVariant
+        val activeTint = remember(labelColor) { ColorFilter.tint(labelColor) }
+        val idleTint = remember(idleColor) { ColorFilter.tint(idleColor) }
+        val activeIcon = rememberVectorPainter(destination.iconSelected)
+        val idleIcon = rememberVectorPainter(destination.iconNotSelected)
         val slidePx = with(LocalDensity.current) { 14.dp.toPx() }
 
         Box(
@@ -1054,27 +1019,25 @@ class AxActivity : ComponentActivity() {
                     layout(w, h) { placeable.place(0, 0) }
                 }
                 .clip(CircleShape)
-                .clickable(onClick = onClick)
+                .selectable(selected = selected, role = Role.Tab, onClick = onClick)
         ) {
             Box(modifier = Modifier.padding(start = CapsuleIconStart)) {
                 val iconContent: @Composable () -> Unit = {
-                    Crossfade(
-                        targetState = selected,
-                        animationSpec = tween(durationMillis = 180),
-                        label = "capsuleItemIcon"
-                    ) { isSelected ->
-                        Icon(
-                            imageVector = if (isSelected) destination.iconSelected else destination.iconNotSelected,
-                            contentDescription = label,
-                            tint = if (isSelected) MaterialTheme.colorScheme.onSecondaryContainer
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.graphicsLayer {
-                                scaleX = pop
-                                scaleY = pop
-                                // Ikon diredupkan sedikit (lebih kuat saat kapsul idle) supaya tidak terlalu kontras.
-                                alpha = contentAlpha(isSelected)
-                            }
-                        )
+                    Canvas(
+                        contentDescription = label,
+                        modifier = Modifier.size(CapsuleIconSize).graphicsLayer {
+                            val scale = 1f + 0.12f * expansion() - 0.09f * press()
+                            scaleX = scale
+                            scaleY = scale
+                        }
+                    ) {
+                        val amount = expansion()
+                        if (amount < 1f) with(idleIcon) {
+                            draw(size, (1f - amount) * contentAlpha(false), idleTint)
+                        }
+                        if (amount > 0f) with(activeIcon) {
+                            draw(size, amount * contentAlpha(true), activeTint)
+                        }
                     }
                 }
                 if (badgeCount > 0) {
@@ -1113,12 +1076,24 @@ private class TabSwipeState {
     var offsetPx by mutableFloatStateOf(0f)
     var width by mutableFloatStateOf(0f)
     var hold by mutableStateOf<BottomBarDestination?>(null)
-    val pill = Animatable(0f)
+    val pill = PillMotion(BottomBarDestination.entries.size)
+    val timing = TransitionTiming()
+    private var tabCount = 0
+
+    fun align(index: Int, count: Int) {
+        if (index < 0) return
+        if (tabCount != count) {
+            tabCount = count
+            pill.place(index.toFloat(), index)
+        } else {
+            pill.aimAt(index)
+        }
+    }
 
     /** Animasi lepas-jari sedang jalan; boleh disela jari berikutnya kapan saja. */
     var settling by mutableStateOf(false)
 
-    /** Serah-terima ke tab asli (beberapa frame saja); satu-satunya fase yang tidak bisa disela. */
+    /** A tap can end the swipe preview immediately, even during handoff. */
     var handingOff by mutableStateOf(false)
     var job: Job? = null
     private var generation = 0
@@ -1129,50 +1104,34 @@ private class TabSwipeState {
     /** Hold-lalu-geser pada kapsul: pill mengikuti jari, lepas = buka tab yang dituju. */
     var scrubbing by mutableStateOf(false)
     var scrubPos by mutableFloatStateOf(0f)
-    var releasePosition: Float? = null
 
     fun interruptDrag() {
-        if (handingOff) return
+        // The route switch itself is synchronous. Cancel only the remaining
+        // slide or preview, and prevent its cleanup from changing a later tap.
         generation++
         job?.cancel()
+        job = null
         settling = false
-        offsetPx = 0f
+        hold = null
+        skipNavTransition = false
+        handingOff = false
+        if (offsetPx != 0f) {
+            pill.place(position((tabCount - 1).coerceAtLeast(0).toFloat()), pill.target)
+            offsetPx = 0f
+        }
     }
 
-    /** Animasi tap di kapsul: dari tab [tapFrom] ke [tapTo] (-1 = tidak sedang tap). */
-    var tapFrom by mutableIntStateOf(-1)
-    var tapTo by mutableIntStateOf(-1)
+    fun expansion(index: Int, maxIndex: Float): Float {
+        if (scrubbing) return max(0f, 1f - abs(scrubPos - index))
+        if (offsetPx == 0f) return pill.weight(index)
+        // Keep an interrupted tap's distribution as the start of the swipe.
+        val drag = progress
+        val neighbor = (pill.target + if (drag > 0f) 1 else -1).coerceIn(0, maxIndex.toInt())
+        return lerp(pill.weight(index), if (index == neighbor) 1f else 0f, abs(drag))
+    }
 
-    val isTapping: Boolean
-        get() = tapFrom >= 0 && tapTo >= 0 && tapFrom != tapTo && !scrubbing && offsetPx == 0f
-
-    private fun tapT(): Float = ((pill.value - tapFrom) / (tapTo - tapFrom).toFloat()).coerceIn(0f, 1f)
-
-    /** Seberapa "terpilih" (melebar + label tampak) item [index]: 0f..1f. */
-    fun expansion(index: Int, maxIndex: Float): Float =
-        if (isTapping) {
-            when (index) {
-                tapTo -> tapT()
-                tapFrom -> 1f - tapT()
-                else -> 0f
-            }
-        } else {
-            max(0f, 1f - abs(position(maxIndex) - index))
-        }
-
-    /** Dua item yang diapit indikator dan pecahan di antaranya (untuk menggambar pill). */
-    fun spanFrom(maxIndex: Float): Int =
-        if (isTapping) tapFrom else floor(position(maxIndex)).toInt().coerceIn(0, maxIndex.toInt())
-
-    fun spanTo(maxIndex: Float): Int =
-        if (isTapping) tapTo else min(spanFrom(maxIndex) + 1, maxIndex.toInt())
-
-    fun spanFraction(maxIndex: Float): Float =
-        if (isTapping) tapT() else (position(maxIndex) - spanFrom(maxIndex)).coerceIn(0f, 1f)
-
-    /** Posisi indikator kapsul sebagai indeks kontinu: hold-geser > tap/spring + progres geser konten. */
     fun position(maxIndex: Float): Float =
-        (if (scrubbing) scrubPos else pill.value + progress).coerceIn(0f, maxIndex)
+        (if (scrubbing) scrubPos else pill.target + progress).coerceIn(0f, maxIndex)
 
     /** Progres geser -1f..1f (positif = menuju tab berikutnya), dipakai pill. */
     val progress: Float
@@ -1234,29 +1193,27 @@ private class TabSwipeState {
 
             animate(offsetPx, if (toLeft) -w else w, velocity, spec) { v, _ -> offsetPx = v }
 
-            // Serah-terima (tidak bisa dibatalkan): preview tujuan menutupi layar di posisi 0,
-            // NavHost pindah tab tanpa animasi, preview dilepas setelah tab asli tampil.
-            withContext(NonCancellable) {
-                handingOff = true
-                try {
-                    settling = false
-                    hold = target
-                    skipNavTransition = true
-                    pill.snapTo(targetIndex.toFloat())
-                    offsetPx = 0f
-                    navigateTo(target)
-                    withTimeoutOrNull(400) {
-                        snapshotFlow { routeNow() }.first { it == target.direction.route }
-                    }
-                    repeat(2) { withFrameNanos { } }
-                } finally {
-                    hold = null
-                    skipNavTransition = false
-                    handingOff = false
-                }
+            // Commit without a suspension point. The old preview can then be
+            // removed at once if a new tap interrupts the handoff.
+            if (mine != generation) return
+            handingOff = true
+            settling = false
+            hold = target
+            skipNavTransition = true
+            pill.place(targetIndex.toFloat(), targetIndex)
+            offsetPx = 0f
+            navigateTo(target)
+            withTimeoutOrNull(400) {
+                snapshotFlow { routeNow() }.first { it == target.direction.route }
             }
+            repeat(2) { withFrameNanos { } }
         } finally {
-            if (generation == mine) settling = false
+            if (generation == mine) {
+                hold = null
+                skipNavTransition = false
+                handingOff = false
+                settling = false
+            }
         }
     }
 }
@@ -1290,8 +1247,8 @@ private const val CapsuleIconAlpha = 0.75f
 private val CapsuleReserve = CapsuleItemHeight + 12.dp + CapsuleGap
 
 /**
- * Geometri kapsul. Item ke-i melebar sebesar extras[i] * expansion(i); indikator = interpolasi
- * tepi dua item yang diapitnya. Semua dihitung dari [TabSwipeState] (mode tap atau mode jari).
+ * Width and both indicator edges use the same expansion weights. In
+ * particular, a mid-flight reversal preserves the currently displayed edges.
  */
 private class CapsuleMetrics(
     val basePx: Float,
@@ -1303,26 +1260,20 @@ private class CapsuleMetrics(
     fun width(index: Int, sw: TabSwipeState, maxIdx: Float): Float =
         basePx + sw.expansion(index, maxIdx) * extras[index]
 
-    fun left(index: Int, sw: TabSwipeState, maxIdx: Float): Float {
+    private fun edge(sw: TabSwipeState, maxIdx: Float, right: Boolean): Float {
         var x = 0f
-        for (j in 0 until index) x += width(j, sw, maxIdx) + gapPx
-        return x
+        var result = 0f
+        for (i in 0 until count) {
+            val weight = sw.expansion(i, maxIdx)
+            val w = basePx + weight * extras[i]
+            result += weight * if (right) x + w else x
+            x += w + gapPx
+        }
+        return result
     }
 
-    private fun right(index: Int, sw: TabSwipeState, maxIdx: Float): Float =
-        left(index, sw, maxIdx) + width(index, sw, maxIdx)
-
-    fun pillLeft(sw: TabSwipeState, maxIdx: Float): Float {
-        val i0 = sw.spanFrom(maxIdx).coerceIn(0, count - 1)
-        val i1 = sw.spanTo(maxIdx).coerceIn(0, count - 1)
-        return lerp(left(i0, sw, maxIdx), left(i1, sw, maxIdx), sw.spanFraction(maxIdx))
-    }
-
-    fun pillRight(sw: TabSwipeState, maxIdx: Float): Float {
-        val i0 = sw.spanFrom(maxIdx).coerceIn(0, count - 1)
-        val i1 = sw.spanTo(maxIdx).coerceIn(0, count - 1)
-        return lerp(right(i0, sw, maxIdx), right(i1, sw, maxIdx), sw.spanFraction(maxIdx))
-    }
+    fun pillLeft(sw: TabSwipeState, maxIdx: Float) = edge(sw, maxIdx, false)
+    fun pillRight(sw: TabSwipeState, maxIdx: Float) = edge(sw, maxIdx, true)
 
     /** Kebalikan dari pusat indikator: posisi x (px, relatif ke tepi kiri baris item) -> indeks kontinu. */
     fun pAtX(x: Float, sw: TabSwipeState, maxIdx: Float): Float {

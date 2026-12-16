@@ -108,7 +108,6 @@ import kotlinx.coroutines.launch
 @Composable
 fun SettingsScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelGlobal) {
     val preview = frb.axeron.manager.ui.navigation.LocalTabPreview.current
-    val openSetting = frb.axeron.manager.ui.navigation.LocalSettingsOpen.current
     val activateViewModel = viewModelGlobal.activateViewModel
     val settings = viewModelGlobal.settingsViewModel
 //    val privilegeViewModel = viewModelGlobal.privilegeViewModel
@@ -369,7 +368,7 @@ fun SettingsScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelG
                         iconVector = Icons.Filled.Edit,
                         label = stringResource(R.string.settings_editor),
                         onClick = {
-                            openSetting(SettingsEditorScreenDestination)
+                            navigator.navigateOnce(SettingsEditorScreenDestination)
                         }
                     )
                 }
@@ -381,7 +380,7 @@ fun SettingsScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelG
                         iconVector = Icons.Filled.Memory,
                         label = stringResource(R.string.process_manager),
                         onClick = {
-                            openSetting(ProcessManagerScreenDestination)
+                            navigator.navigateOnce(ProcessManagerScreenDestination)
                         }
                     )
                 }
@@ -391,7 +390,7 @@ fun SettingsScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelG
                     iconVector = Icons.Filled.Palette,
                     label = stringResource(R.string.appearance),
                     onClick = {
-                        openSetting(AppearanceScreenDestination)
+                        navigator.navigateOnce(AppearanceScreenDestination)
                     }
                 )
 
@@ -400,7 +399,7 @@ fun SettingsScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelG
                     iconVector = Icons.Filled.BugReport,
                     label = stringResource(R.string.developer),
                     onClick = {
-                        openSetting(DeveloperScreenDestination)
+                        navigator.navigateOnce(DeveloperScreenDestination)
                     }
                 )
 

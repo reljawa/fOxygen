@@ -2,41 +2,94 @@ package motion
 
 import android.os.Handler
 import android.os.Looper
-import frb.axeron.manager.ui.navigation.LatestChoice
+import frb.axeron.manager.ui.navigation.PillMotion
+import frb.axeron.manager.ui.navigation.TabAction
+import frb.axeron.manager.ui.navigation.TransitionTiming
 import frb.axeron.manager.ui.util.TerminalBuffer
 import kotlinx.coroutines.*
-import kotlinx.coroutines.channels.Channel
 import java.nio.file.Files
 import kotlin.random.Random
 
-// Actual queue, synthetic frame clock. A transition occupies 1..24 frames.
-// Never emit intermediate choices from an unfinished transition.
-private suspend fun navigation() = coroutineScope {
+// Drive the production tap decisions without a frame between requests. A
+// test that checks only the very last destination would miss lost input.
+private fun navigation() {
+    val tabs = listOf("Home", "Privilege", "Plugin", "Settings")
     val random = Random(15001)
-    val frames = Channel<Unit>()
-    val choices = LatestChoice<Int>()
-    var ready = false
-    val delivered = mutableListOf<Int>()
-    val receiver = launch {
-        choices.consume({ frames.receive() }, { ready }) { delivered.add(it) }
-    }
-    repeat(1000) { burst ->
-        var expected = -1
-        val count = random.nextInt(1, 25)
-        repeat(count) { index ->
-            ready = index == count - 1
-            repeat(if (index == 0) 100 else random.nextInt(0, 7)) {
-                expected = random.nextInt(8)
-                choices.offer(expected)
+    val motion = PillMotion(tabs.size)
+    val timing = TransitionTiming()
+    var route = tabs[0]
+    val seen = IntArray(3)
+    var now = 0L
+    val before = FloatArray(tabs.size)
+    repeat(1000) {
+        repeat(100) {
+            val index = random.nextInt(tabs.size)
+            if (route == "Settings" && random.nextBoolean()) route = "Appearance"
+            val parent = if (route == "Appearance") "Settings" else null
+            val expected = when (tabs[index]) {
+                route -> TabAction.Reselect
+                parent -> TabAction.ReturnToTab
+                else -> TabAction.SwitchTab
             }
-            frames.send(Unit)
-            yield()
-            check(delivered.size == burst + if (ready) 1 else 0)
+            for (i in tabs.indices) before[i] = motion.weight(i)
+            val action = motion.tap(index, tabs[index], route, parent)
+            check(action == expected)
+            seen[action.ordinal]++
+            check(motion.target == index && motion.press(index) == 1f)
+            for (i in tabs.indices) check(before[i] == motion.weight(i))
+            if (action != TabAction.Reselect) timing.started(now)
+            route = tabs[index]
+            if (random.nextBoolean()) {
+                val elapsed = random.nextInt(1, 26)
+                now += elapsed
+                motion.advance(elapsed * 0.001f, 1f)
+            }
+            var sum = 0f
+            for (i in tabs.indices) {
+                val weight = motion.weight(i)
+                check(weight in 0f..1f)
+                sum += weight
+            }
+            check(kotlin.math.abs(sum - 1f) < 0.0001f)
         }
-        check(delivered.last() == expected)
+        repeat(100) { motion.advance(1f / 120f, 1f) }
+        check(!motion.running && motion.weight(tabs.indexOf(route)) == 1f)
+        now += 1000L
     }
-    receiver.cancelAndJoin()
-    println("PASS 1000 randomized bursts, >=100000 inputs, one final choice per burst")
+    check(seen.all { it > 0 } && seen.sum() == 100000)
+    val burst = TransitionTiming()
+    burst.started(0)
+    check(!burst.quick(0))
+    burst.started(35)
+    check(burst.quick(36) && !burst.quick(500))
+    burst.started(600)
+    check(!burst.quick(600))
+
+    // A -> D -> A before D settles. Geometry and velocity are continuous,
+    // and no intermediate tab label should appear.
+    for (hz in listOf(60, 90, 120, 144)) {
+        val frame = 1f / hz
+        motion.place(0f, 0)
+        motion.tap(3, tabs[3], tabs[0], null)
+        repeat(hz / 20) { motion.advance(frame, 1f) }
+        val atTurn = motion.weight(3)
+        check(atTurn in 0.1f..0.9f)
+        motion.tap(0, tabs[0], tabs[3], null)
+        check(motion.weight(3) == atTurn)
+        motion.advance(0.0001f, 1f)
+        check(motion.weight(3) > atTurn)
+        repeat(hz / 2) {
+            motion.advance(frame, 1f)
+            check(motion.weight(1) == 0f && motion.weight(2) == 0f)
+        }
+        check(!motion.running && motion.weight(0) == 1f)
+    }
+    motion.place(1.25f, 1)
+    check(motion.weight(1) == 0.75f && motion.weight(2) == 0.25f)
+    motion.advance(0.01f, 0f)
+    check(!motion.running && motion.weight(1) == 1f)
+    println("PASS 100000 synchronous decisions, reselect/return/switch " + seen.joinToString("/"))
+    println("PASS reversal at 60/90/120/144 Hz (synthetic), swipe release, animation scale zero")
 }
 
 private suspend fun TerminalBuffer<String>.flush() = coroutineScope {
