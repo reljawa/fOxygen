@@ -74,7 +74,7 @@ fun PluginList(
     val fetchChangeLogFailed = stringResource(R.string.fetch_changelog_failed)
 
     suspend fun onModuleUpdate(
-        plugin: PluginInfo,
+        row: PluginViewModel.Row,
         changelogUrl: String,
         downloadUrl: String,
         fileName: String,
@@ -103,7 +103,7 @@ fun PluginList(
             showToast(fetchChangeLogFailed.format(it.message))
             return
         }.ifBlank {
-            showToast(fetchChangeLogFailed.format(plugin.prop.name))
+            showToast(fetchChangeLogFailed.format(row.name))
             return
         }
 
@@ -120,9 +120,9 @@ fun PluginList(
             return
         }
 
-        showToast(startDownloadingText.format(plugin.prop.name))
+        showToast(startDownloadingText.format(row.name))
 
-        val downloading = downloadingText.format(plugin.prop.name)
+        val downloading = downloadingText.format(row.name)
         withContext(Dispatchers.IO) {
             download(
                 context,
@@ -147,10 +147,11 @@ fun PluginList(
     val failedUninstall = stringResource(R.string.failed_to_uninstall_plugin)
     val restartService = stringResource(R.string.restart_service)
 
-    suspend fun onModuleUninstall(plugin: PluginInfo) {
+    suspend fun onModuleUninstall(row: PluginViewModel.Row) {
+        val plugin = row.plugin
         val confirmResult = confirmDialog.awaitConfirm(
             askUninstallPlugin,
-            content = moduleUninstallConfirm.format(plugin.prop.name),
+            content = moduleUninstallConfirm.format(row.name),
             confirm = uninstall,
             dismiss = cancel
         )
@@ -168,9 +169,9 @@ fun PluginList(
             viewModel.refreshOne(plugin.dirId)
         }
         if (success) {
-            successUninstall.format(plugin.prop.name)
+            successUninstall.format(row.name)
         } else {
-            failedUninstall.format(plugin.prop.name)
+            failedUninstall.format(row.name)
         }
         if (success) {
             restartService
@@ -183,11 +184,12 @@ fun PluginList(
     val restore = stringResource(R.string.restore)
     val moduleRestoreConfirm = stringResource(R.string.restore_plugin_confirmation)
 
-    suspend fun onModuleRestore(plugin: PluginInfo) {
+    suspend fun onModuleRestore(row: PluginViewModel.Row) {
+        val plugin = row.plugin
 
         val confirmResult = confirmDialog.awaitConfirm(
             askRestorePlugin,
-            content = moduleRestoreConfirm.format(plugin.prop.name),
+            content = moduleRestoreConfirm.format(row.name),
             confirm = restore,
             dismiss = cancel
         )
@@ -243,7 +245,8 @@ fun PluginList(
                 }
 
                 else -> {
-                    itemsIndexed(viewModel.pluginList, key = { _, item -> item.dirId.ifBlank { item.prop.id } }) { index, plugin ->
+                    itemsIndexed(viewModel.pluginList, key = { _, item -> item.plugin.dirId.ifBlank { item.id } }) { index, row ->
+                        val plugin = row.plugin
                         val scope = rememberCoroutineScope()
                         val updatedModule by remember(viewModel, plugin) {
                             derivedStateOf { viewModel.updateFor(plugin) }
@@ -259,27 +262,27 @@ fun PluginList(
                             navigator = navigator,
                             settings = settings,
                             viewModel = viewModel,
-                            plugin = plugin,
+                            row = row,
                             updateUrl = updatedModule.first,
                             onUninstall = {
-                                scope.launch { onModuleUninstall(plugin) }
+                                scope.launch { onModuleUninstall(row) }
                             },
                             onRestore = {
-                                scope.launch { onModuleRestore(plugin) }
+                                scope.launch { onModuleRestore(row) }
                             },
                             onCheckChanged = {
                                 viewModel.toggle(plugin) {
                                     val message = if (plugin.enabled) failedDisable else failedEnable
-                                    scope.launch { snackBarHost.showSnackbar(message.format(plugin.prop.name)) }
+                                    scope.launch { snackBarHost.showSnackbar(message.format(row.name)) }
                                 }
                             },
                             onUpdate = {
                                 scope.launch {
                                     onModuleUpdate(
-                                        plugin,
+                                        row,
                                         updatedModule.third,
                                         updatedModule.first,
-                                        "${plugin.prop.name}-${updatedModule.second}.zip"
+                                        "${row.name}-${updatedModule.second}.zip"
                                     )
                                     viewModel.fetchModuleList()
                                 }

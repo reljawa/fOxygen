@@ -20,6 +20,7 @@ import frb.axeron.manager.data.AxshLauncher
 import frb.axeron.manager.service.ServerWatch
 import kotlin.concurrent.thread
 import frb.axeron.manager.ui.component.BannerFrameCache
+import frb.axeron.manager.ui.component.PluginBannerSource
 import frb.axeron.manager.ui.util.ThrottledAppIconFetcher
 import frb.axeron.manager.ui.util.createShellBuilder
 import me.zhanghai.android.appiconloader.coil.AppIconKeyer
@@ -123,8 +124,10 @@ class AxeronApplication : Engine(), ImageLoaderFactory {
     override fun onTrimMemory(level: Int) {
         super.onTrimMemory(level)
         // Not created yet: nothing to clear (and asking for it here would create it).
-        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN && imageLoaderCreated) {
-            Coil.imageLoader(this).memoryCache?.clear()
+        if (level >= ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) {
+            if (imageLoaderCreated) Coil.imageLoader(this).memoryCache?.clear()
+            PluginBannerSource.trimMemory()
+            BannerFrameCache.trimMemory(level >= ComponentCallbacks2.TRIM_MEMORY_BACKGROUND)
         }
     }
 }

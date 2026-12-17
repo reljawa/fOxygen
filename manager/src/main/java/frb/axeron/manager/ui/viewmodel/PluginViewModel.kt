@@ -11,7 +11,7 @@ import androidx.compose.runtime.setValue
 import androidx.core.content.edit
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
-import frb.axeron.manager.ui.component.prefetchPluginBanners
+import frb.axeron.manager.ui.component.BannerWatch
 import frb.axeron.api.Axeron
 import frb.axeron.manager.AxeronApplication.Companion.axeronApp
 import frb.axeron.manager.ui.util.HanziToPinyin
@@ -70,12 +70,12 @@ class PluginViewModel(application: Application) : AndroidViewModel(application) 
 
     // PluginInfo.prop reconstructs a ModuleProp via Gson. Read it once per
     // listing, outside sorting and the main-thread search loop.
-    private class Row(val plugin: PluginInfo) {
-        private val prop = plugin.prop
+    internal class Row(val plugin: PluginInfo, isRoot: () -> Boolean) {
+        val prop = plugin.prop
         val id = prop.id
         val name = prop.name
         val pinyin = HanziToPinyin.getInstance().toPinyinString(name)
-        val hasBanner = prop.banner.isNotBlank()
+        val banner = if (prop.banner.isNotBlank()) PluginBannerSource(prop, isRoot()) else null
     }
 
     private var rows by mutableStateOf<List<Row>>(emptyList())
@@ -90,39 +90,46 @@ class PluginViewModel(application: Application) : AndroidViewModel(application) 
         rows.sortedWith((if (getSelectedAsc == 0) order else order.reversed()).thenBy { it.id })
     }
 
-    val pluginList by derivedStateOf {
+    internal val pluginList by derivedStateOf {
         val query = search
-        sortedRows.filter {
-            query.isEmpty() || it.id.contains(query, true) || it.name.contains(query, true) ||
+        if (query.isEmpty()) sortedRows
+        else sortedRows.filter {
+            it.id.contains(query, true) || it.name.contains(query, true) ||
                 it.pinyin.contains(query, true)
-        }.map { it.plugin }
+        }
     }
 
-    internal var banners by mutableStateOf<Map<PluginInfo, PluginBannerSource>>(emptyMap())
-        private set
+    // File contents do not change the path set. Rebuild this index only when
+    // metadata changes, never for a frame update or a write to a single file.
+    private val locals by derivedStateOf {
+        buildMap {
+            for (row in rows) {
+                val banner = row.banner ?: continue
+                if (banner.localPath != null) put(row.id, banner)
+            }
+        }
+    }
 
     val watchedPaths by derivedStateOf {
-        banners.values.mapNotNull { it.localPath }.sorted().take(256)
+        locals.values.mapNotNull { it.localPath }.sorted().take(256)
     }
 
-    private var watchedBefore = false
+    private val bannerWatch by lazy {
+        BannerWatch(viewModelScope) { paths, gap ->
+            if (gap) locals.values.forEach { it.invalidate() }
+            val subscribed = paths.toHashSet()
+            PluginFiles.changes(paths).buffer(256)
+                .catch { Log.w(TAG, "Banner observer unavailable", it) }
+                .collect { id ->
+                    val source = locals[id] ?: return@collect
+                    if (source.localPath in subscribed) source.invalidate()
+                }
+        }
+    }
 
     suspend fun watchBanners(paths: List<String>) {
-        if (paths.isEmpty() || !getApplication<Application>().getSharedPreferences("settings", Context.MODE_PRIVATE)
-                .getBoolean("use_banner", true)) return
-        // A file may have changed while the tab had no observer. Renew only
-        // local sources on return. Off-screen cards remain lazy, identical
-        // content keeps its existing painter.
-        if (watchedBefore) banners = banners.mapValues { (_, source) ->
-            if (source.localPath != null) source.renewed() else source
-        }
-        watchedBefore = true
-        PluginFiles.changes(paths).buffer(256).catch { Log.w(TAG, "Banner observer unavailable", it) }
-            .collect { id ->
-                val plugin = rows.firstOrNull { it.id == id }?.plugin ?: return@collect
-                val previous = banners[plugin] ?: return@collect
-                if (previous.localPath in paths) banners = banners + (plugin to previous.renewed())
-            }
+        if (paths.isNotEmpty() && getApplication<Application>().getSharedPreferences("settings", Context.MODE_PRIVATE)
+                .getBoolean("use_banner", true)) bannerWatch.observe(paths)
     }
 
     private var refreshJob: Job? = null
@@ -182,12 +189,15 @@ class PluginViewModel(application: Application) : AndroidViewModel(application) 
 
     // The HTTP check may finish after a refresh or a switch. Never attach its
     // result to a different version of a row, even if the ID is unchanged.
-    private suspend fun checkRows(items: List<PluginInfo>) = kotlinx.coroutines.coroutineScope {
-        val results = items.map { plugin ->
-            async(Dispatchers.IO) {
-                plugin to networkGate.withPermit { checkUpdate(plugin) }
+    private suspend fun checkRows(items: List<Row>) = kotlinx.coroutines.coroutineScope {
+        val results = items.mapNotNull { row ->
+            val plugin = row.plugin
+            if (row.prop.updateJson.isEmpty() || plugin.remove || plugin.update || !plugin.enabled) null
+            else async(Dispatchers.IO) {
+                plugin to networkGate.withPermit { checkUpdate(row) }
             }
         }.awaitAll()
+        if (results.isEmpty()) return@coroutineScope
         val current = plugins.toHashSet()
         updates = updates + results.filter { it.first in current && it.second.first.isNotEmpty() }
         pluginUpdateCount = updates.size
@@ -209,22 +219,21 @@ class PluginViewModel(application: Application) : AndroidViewModel(application) 
             val fresh = try {
                 listingLock.withLock {
                     val old = rows.firstOrNull { it.id == id } ?: error("Unknown plugin")
-                    val (row, source) = withContext(Dispatchers.IO) {
+                    val row = withContext(Dispatchers.IO) {
                         if (desired != null) {
                             check(!old.plugin.remove && !old.plugin.updateInstall)
                             if (old.plugin.enabled != desired) {
                                 failed = !AxeronPluginService.togglePlugin(id, desired)
                             }
                         }
-                        val next = Row(checkNotNull(Axeron.getPluginById(id)))
+                        val next = Row(checkNotNull(Axeron.getPluginById(id))) { Axeron.getAxeronInfo().isRoot() }
                         check(next.id == id)
-                        next to if (next.hasBanner) PluginBannerSource(next.plugin, Axeron.getAxeronInfo().isRoot()) else null
+                        next
                     }
                     if (desired != null && row.plugin.enabled != desired) failed = true
-                    banners = (banners - old.plugin).let { if (source == null) it else it + (row.plugin to source) }
                     updates = updates - old.plugin
                     publish(rows.map { if (it === old) row else it })
-                    row.plugin
+                    row
                 }
             } catch (e: CancellationException) {
                 throw e
@@ -251,14 +260,12 @@ class PluginViewModel(application: Application) : AndroidViewModel(application) 
                 listingLock.withLock {
                     val result = withContext(Dispatchers.IO) {
                         val root = Axeron.getAxeronInfo().isRoot()
-                        val loaded = Axeron.requireService().plugins.list.filterNotNull().map(::Row).distinctBy { it.id }
-                        loaded to loaded.filter { it.hasBanner }.associate {
-                            it.plugin to PluginBannerSource(it.plugin, root)
-                        }
+                        Axeron.requireService().plugins.list.mapNotNull { plugin ->
+                            plugin?.let { Row(it) { root } }
+                        }.distinctBy { it.id }
                     }
-                    banners = result.second
                     updates = emptyMap()
-                    publish(result.first)
+                    publish(result)
                     loadedOnce = true
                     isNeedRefresh = false
                     result
@@ -271,16 +278,7 @@ class PluginViewModel(application: Application) : AndroidViewModel(application) 
                 return@launch
             }
             isRefreshing = false
-            launch(Dispatchers.IO) {
-                try {
-                    prefetchPluginBanners(getApplication<Application>(), listing.second.values)
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (e: Exception) {
-                    Log.w(TAG, "Cannot prefetch banners", e)
-                }
-            }
-            checkRows(listing.first.map { it.plugin })
+            checkRows(listing)
         }
     }
 
@@ -288,12 +286,9 @@ class PluginViewModel(application: Application) : AndroidViewModel(application) 
         return version.replace(Regex("[^a-zA-Z0-9.\\-_]"), "_")
     }
 
-    private fun checkUpdate(pluginInfo: PluginInfo): Triple<String, String, String> {
+    private fun checkUpdate(row: Row): Triple<String, String, String> {
         val empty = noUpdate
-        val prop = pluginInfo.prop
-        if (prop.updateJson.isEmpty() || pluginInfo.remove || pluginInfo.update || !pluginInfo.enabled) {
-            return empty
-        }
+        val prop = row.prop
         val result = runCatching {
             axeronApp.okhttpClient.newCall(Request.Builder().url(prop.updateJson).build())
                 .execute().use { response ->

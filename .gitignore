@@ -9,3 +9,8 @@ local.properties
 /manager/signing.properties
 /out
 /signing.properties
+# Private APK signing material
+*.jks
+*.keystore
+*.p12
+*.pfx

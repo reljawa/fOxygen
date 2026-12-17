@@ -26,7 +26,15 @@ require(targetAbi == null || targetAbi in supportedAbis) { "Unsupported foxygenA
 val localProperties = Properties().apply {
     val localPropertiesFile = rootProject.file("local.properties")
     if (localPropertiesFile.exists()) {
-        load(FileInputStream(localPropertiesFile))
+        FileInputStream(localPropertiesFile).use { load(it) }
+    }
+    // Actions injects the credentials for this build step only. Local builds
+    // still use local.properties. Preserve special characters in passwords.
+    System.getenv("FOXYGEN_SIGNING_FILE")?.let { path ->
+        setProperty("signing.storeFile", path)
+        setProperty("signing.storePassword", requireNotNull(System.getenv("KEYSTORE_PASSWORD")))
+        setProperty("signing.keyAlias", requireNotNull(System.getenv("KEY_ALIAS")))
+        setProperty("signing.keyPassword", requireNotNull(System.getenv("KEY_PASSWORD")))
     }
 }
 

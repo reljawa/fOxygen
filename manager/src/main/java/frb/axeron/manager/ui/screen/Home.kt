@@ -63,6 +63,10 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.lifecycle.Lifecycle
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.repeatOnLifecycle
+import frb.axeron.manager.ui.navigation.LocalTabPreview
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -599,41 +603,10 @@ fun StatusCard(
 
                         Spacer(Modifier.weight(1f))
 
-                        var time by remember { mutableLongStateOf(0) }
-
-                        val preview = frb.axeron.manager.ui.navigation.LocalTabPreview.current
-                        LaunchedEffect(preview) {
-                            do {
-                                time =
-                                    SystemClock.elapsedRealtime() - axeronInfo.serverInfo.starting
-                                if (!preview) delay(1000)
-                            } while (!preview)
-                        }
-                        val daySingular = stringResource(R.string.day_singular)
-                        val dayPlural = stringResource(R.string.day_plural)
-
-                        fun formatUptime(millis: Long): String {
-                            val totalSeconds = millis / 1000
-                            val days = totalSeconds / 86400
-                            val hours = (totalSeconds % 86400) / 3600
-                            val minutes = (totalSeconds % 3600) / 60
-                            val seconds = totalSeconds % 60
-
-                            val dayPart = when {
-                                days == 1L -> "1 $daySingular "
-                                days > 1 -> "$days $dayPlural "
-                                else -> ""
-                            }
-
-                            return "T+$dayPart%02d:%02d:%02d".format(hours, minutes, seconds)
-                        }
-
-                        Text(
-                            text = formatUptime(time),
-                            style = MaterialTheme.typography.bodySmall,
+                        ServerUptime(
+                            started = axeronInfo.serverInfo.starting,
                             color = if (bannerFile != null) tone.content.copy(alpha = 0.85f)
-                            else MaterialTheme.colorScheme.onSurfaceVariant,
-                            fontFamily = FontFamily.Monospace
+                            else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                     }
@@ -868,4 +841,46 @@ fun IssueReportCard() {
             }
         }
     }
+}
+
+// Only this text observes the clock. A swipe preview needs a single sample.
+@Composable
+private fun ServerUptime(started: Long, color: Color) {
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    val preview = LocalTabPreview.current
+    fun elapsed() = (SystemClock.elapsedRealtime() - started).coerceAtLeast(0L)
+    var time by remember(started) { mutableLongStateOf(elapsed()) }
+    if (!preview) LaunchedEffect(lifecycle, started) {
+        lifecycle.repeatOnLifecycle(Lifecycle.State.RESUMED) {
+            while (true) {
+                time = elapsed()
+                delay(1000L - time % 1000L)
+            }
+        }
+    }
+    val daySingular = stringResource(R.string.day_singular)
+    val dayPlural = stringResource(R.string.day_plural)
+
+    fun formatUptime(millis: Long): String {
+        val totalSeconds = millis / 1000
+        val days = totalSeconds / 86400
+        val hours = (totalSeconds % 86400) / 3600
+        val minutes = (totalSeconds % 3600) / 60
+        val seconds = totalSeconds % 60
+
+        val dayPart = when {
+            days == 1L -> "1 $daySingular "
+            days > 1 -> "$days $dayPlural "
+            else -> ""
+        }
+
+        return "T+$dayPart%02d:%02d:%02d".format(hours, minutes, seconds)
+    }
+
+    Text(
+        text = formatUptime(time),
+        style = MaterialTheme.typography.bodySmall,
+        color = color,
+        fontFamily = FontFamily.Monospace
+    )
 }

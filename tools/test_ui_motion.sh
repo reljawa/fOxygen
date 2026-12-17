@@ -10,7 +10,7 @@ jar_path() { find "$jars" -name "$1.jar" -print -quit; }
 coroutines=${COROUTINES_JAR:-$(jar_path kotlinx-coroutines-core-jvm-1.9.0)}
 test -f "$coroutines" || { echo "Set COROUTINES_JAR to kotlinx-coroutines-core-jvm.jar" >&2; exit 1; }
 ui=manager/src/main/java/frb/axeron/manager/ui
-src=(tools/motion/*.kt server/src/main/java/frb/axeron/server/PluginAssets.kt
+src=(tools/motion/*.kt "$ui/component/BannerWork.kt" server/src/main/java/frb/axeron/server/PluginAssets.kt
      "$ui/util/UidFlags.kt" "$ui/util/TerminalBuffer.kt" "$ui/navigation/PillMotion.kt"
      api/api/src/main/java/frb/axeron/api/utils/AnsiFilter.kt)
 if command -v kotlinc >/dev/null; then

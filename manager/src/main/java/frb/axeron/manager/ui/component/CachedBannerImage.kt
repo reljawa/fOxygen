@@ -19,6 +19,8 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.getValue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import androidx.compose.runtime.snapshotFlow
 import kotlinx.coroutines.withContext
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -58,7 +60,7 @@ import java.util.concurrent.Executors
  * while the splash screen is still up.
  */
 internal object BannerFrameCache {
-    private const val MAX_BYTES = 16 * 1024 * 1024
+    private val MAX_BYTES = bannerBudget(16)
 
     private const val DIR_NAME = "banner_frames"
     private const val FILE_EXT = ".webp"
@@ -120,6 +122,12 @@ internal object BannerFrameCache {
     private fun diskFiles(dir: File): List<File> =
         dir.listFiles { f -> f.isFile && f.name.endsWith(FILE_EXT) }?.toList() ?: emptyList()
 
+    // Keep recent stills across a brief background visit. The per-card
+    // painter may also own a bitmap, so eviction must never recycle it.
+    fun trimMemory(background: Boolean) {
+        frames.trimToSize(if (background) MAX_BYTES / 4 else MAX_BYTES / 2)
+    }
+
     @Synchronized
     fun frame(key: String): Bitmap? = frames.get(id(key))
 
@@ -137,7 +145,7 @@ internal object BannerFrameCache {
      * frame is also written to disk for the next time the app starts.
      */
     fun putFrame(key: String, bitmap: Bitmap, replace: Boolean = false, contentId: String? = null) {
-        if (bitmap.allocationByteCount > MAX_BYTES / 2) return
+        if (bitmap.allocationByteCount > minOf(MAX_BYTES, 8 * 1024 * 1024)) return
         val frameId = id(key)
         val stored = synchronized(this) {
             if (replace || frames.get(frameId) == null) {
@@ -159,6 +167,9 @@ internal object BannerFrameCache {
                     .sortedByDescending { it.lastModified() }
                     .take(PRELOAD_MAX_FILES)
                 for (file in files) {
+                    // Files are newest first. Do not evict today's stills to
+                    // preload yesterday's when the process has a small heap.
+                    if (frames.size() >= MAX_BYTES * 3 / 4) break
                     val parsed = parseName(file.name) ?: continue
                     val bitmap = runCatching { BitmapFactory.decodeFile(file.path) }.getOrNull()
                     if (bitmap == null) {
@@ -296,8 +307,9 @@ fun CachedBannerImage(
     // Stills read back from disk a moment after this card was composed (cold start): the cache
     // announces them through its revision, and they are used on the next frame.
     val revision = BannerFrameCache.revision
-    val warmed = remember(cacheKey, revision) { BannerFrameCache.frame(cacheKey)?.asImageBitmap() }
-    val frame = cached ?: warmed
+    val frame = cached ?: remember(cacheKey, revision) {
+        BannerFrameCache.frame(cacheKey)?.asImageBitmap()
+    }
     // The size the banner was last drawn at, known before the first layout (also from disk).
     val knownSize = remember(cacheKey, revision) { BannerFrameCache.size(cacheKey) }
     val area = if (areaSize != IntSize.Zero) areaSize else knownSize
@@ -310,11 +322,13 @@ fun CachedBannerImage(
     // Card expansion can generate dozens of sizes. Keep drawing the current
     // painter scaled to its bounds and request one new size after motion ends.
     var measured by remember(cacheKey) { mutableStateOf(IntSize.Zero) }
-    LaunchedEffect(cacheKey, measured) {
-        if (measured == IntSize.Zero || measured == areaSize) return@LaunchedEffect
-        if (areaSize != IntSize.Zero) delay(120)
-        areaSize = measured
-        BannerFrameCache.putSize(cacheKey, measured)
+    LaunchedEffect(cacheKey) {
+        snapshotFlow { measured }.collectLatest { next ->
+            if (next == IntSize.Zero || next == areaSize) return@collectLatest
+            if (areaSize != IntSize.Zero) delay(120)
+            areaSize = next
+            BannerFrameCache.putSize(cacheKey, next)
+        }
     }
 
     Box(
@@ -349,7 +363,7 @@ fun CachedBannerImage(
             }
             val drawable = success.result.drawable
             val still = if (drawable is Animatable && model is ByteArray) {
-                withContext(Dispatchers.Default) { decodeBannerStill(model) }
+                withContext(Dispatchers.Default) { decodeBannerStill(model, maxOf(area.width, area.height)) }
             } else {
                 runCatching { drawable.toBitmap() }.getOrNull()
             } ?: return@LaunchedEffect

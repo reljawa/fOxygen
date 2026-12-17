@@ -64,59 +64,52 @@ jobs:
         with:
           packages: "platforms;android-36 build-tools;36.0.0 ndk;29.0.14206865 cmake;3.22.1"
 
-      - name: Prepare signing
+      - name: Test plugin installer
+        run: python3 tools/test_plugin_install.py
+
+      - name: Build and verify APK signature
         env:
           KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
           KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
           KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          PUBLISH: ${{ inputs.publish }}
+          CERT_PIN: ${{ vars.FOXYGEN_CERT_SHA256 }}
+          ABI: ${{ inputs.abi }}
+          BUILD_TYPE: ${{ inputs.build_type }}
         run: |
-          KS="$RUNNER_TEMP/release.jks"
-          valid=0
-          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_B64" | base64 -d > "$KS" 2>/dev/null || true
-            if keytool -list -keystore "$KS" -storepass "$KEYSTORE_PASSWORD" -alias "$KEY_ALIAS" > /dev/null 2>&1; then
-              valid=1
-            fi
-          fi
-          if [ "$valid" = 1 ]; then
-            SP="$KEYSTORE_PASSWORD"
-            KA="$KEY_ALIAS"
-            KP="$KEY_PASSWORD"
-          else
-            if [ "$PUBLISH" = "true" ]; then
-              echo "::error::publishing needs valid signing secrets (KEYSTORE_B64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD)"
+          set -euo pipefail
+          umask 077
+          for name in KEYSTORE_B64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            if [[ -z "${!name:-}" ]]; then
+              echo "::error::Missing $name. Configure signing once with bash tools/foxygen.sh key."
               exit 1
             fi
-            echo "::warning::signing secrets are missing or invalid, using a temporary random keystore"
-            rm -f "$KS"
-            SP="$(openssl rand -hex 16)"
-            KA="ax"
-            KP="$SP"
-            echo "::add-mask::$SP"
-            keytool -genkeypair -keystore "$KS" -storetype PKCS12 -alias "$KA" -keyalg RSA -keysize 2048 -validity 10000 -storepass "$SP" -keypass "$KP" -dname "CN=fOxygen"
+          done
+          FOXYGEN_SIGNING_FILE="$(mktemp "$RUNNER_TEMP/foxygen-XXXXXXXX")"
+          export FOXYGEN_SIGNING_FILE
+          trap 'rm -f -- "$FOXYGEN_SIGNING_FILE"' EXIT
+          printf '%s' "$KEYSTORE_B64" | base64 --decode > "$FOXYGEN_SIGNING_FILE"
+          unset KEYSTORE_B64
+          expected=$(keytool -exportcert -keystore "$FOXYGEN_SIGNING_FILE" -storepass:env KEYSTORE_PASSWORD -alias "$KEY_ALIAS" | sha256sum | cut -d' ' -f1)
+          if [[ -n "$CERT_PIN" && "${CERT_PIN,,}" != "$expected" ]]; then
+            echo "::error::Keystore certificate differs from FOXYGEN_CERT_SHA256. Restore your original signing key."
+            exit 1
           fi
-          {
-            echo "sdk.dir=$ANDROID_HOME"
-            echo "signing.storeFile=$KS"
-            echo "signing.storePassword=$SP"
-            echo "signing.keyAlias=$KA"
-            echo "signing.keyPassword=$KP"
-          } > local.properties
-
-      - name: Test plugin installer
-        run: python3 tools/test_plugin_install.py
-
-      - name: Build
-        env:
-          ABI: ${{ inputs.abi }}
-        run: |
-          set -o pipefail
+          case "$BUILD_TYPE" in Debug|Release) ;; *) exit 1 ;; esac
           chmod +x gradlew
           args=()
-          if [ "$ABI" != "universal" ]; then args+=("-PfoxygenAbi=$ABI"); fi
-          ./gradlew :manager:assemble${{ inputs.build_type }} "${args[@]}" --stacktrace 2>&1 | tee build.log
+          if [[ "$ABI" != universal ]]; then args+=("-PfoxygenAbi=$ABI"); fi
+          ./gradlew ":manager:assemble$BUILD_TYPE" "${args[@]}" --stacktrace 2>&1 | tee build.log
+          unset KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD
+          shopt -s nullglob
+          apks=(manager/build/outputs/apk/*/*.apk)
+          (( ${#apks[@]} > 0 )) || exit 1
+          for apk in "${apks[@]}"; do
+            certs=$("$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --print-certs "$apk")
+            actual=$(awk '/^Signer #[0-9]+ certificate SHA-256 digest:/ {print tolower($NF)}' <<< "$certs")
+            [[ "$actual" == "$expected" ]] || { echo "::error::Unexpected APK signer"; exit 1; }
+            echo "Verified signing certificate SHA-256: $actual" | tee -a "$GITHUB_STEP_SUMMARY"
+          done
 
       - name: Upload build log
         if: ${{ failure() }}

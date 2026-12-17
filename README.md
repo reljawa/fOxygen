@@ -138,22 +138,24 @@ The default APK contains both ARM ABIs. Add `-PfoxygenAbi=arm64-v8a` or `-Pfoxyg
 You can build entirely on GitHub, even from a phone, with the workflow in `.github/workflows/build.yml`.
 
 1. Open the **Actions** tab of your fork and enable workflows.
-2. Optional but recommended: store a permanent signing key as repository secrets (one time):
+2. Keep the original private signing key if you have it. The workflow uses the same four repository secrets for testing and publishing. If they are already valid, continue to step 3. Otherwise sign in to GitHub CLI and run **one** of these commands from your fork.
 
    ```bash
-   keytool -genkeypair -keystore foxygen.jks -storetype PKCS12 -alias foxygen -keyalg RSA -keysize 2048 -validity 10000
-   base64 -w0 foxygen.jks | gh secret set KEYSTORE_B64
-   gh secret set KEYSTORE_PASSWORD
-   gh secret set KEY_ALIAS
-   gh secret set KEY_PASSWORD
+   # Existing JKS or PKCS12. Replace the path and alias with your own.
+   bash tools/foxygen.sh key "$HOME/old.jks" myalias
+   # Only when no original private key is available.
+   bash tools/foxygen.sh key
    ```
 
-   For a PKCS12 keystore, `KEY_PASSWORD` must equal `KEYSTORE_PASSWORD`. Keep a private backup of the keystore: if you lose it, new builds can no longer update installed ones.
-3. Run the workflow:
+   The second command creates or reuses `~/.config/foxygen/foxygen.p12`. Save an encrypted backup outside Termux and keep its password separately. A new key cannot sign an in-place update for a different certificate. Back up your app data before removing any existing installation.
+
+   Check the origin and SHA-256 fingerprint before typing `YA`. Only use a trusted repo and reviewed workflow. The helper copies the selected private entry with its own CI password to GitHub Actions secrets (`KEYSTORE_B64`, `KEYSTORE_PASSWORD`, `KEY_ALIAS`, `KEY_PASSWORD`). It also saves the public fingerprint in the repository variable `FOXYGEN_CERT_SHA256`. A different pin stops setup. The original keystore remains on your device.
+3. Push the branch containing the patch to origin. Use the helper for each test build. It selects the pushed branch and fork automatically. It never publishes a release.
 
    ```bash
-   gh workflow run build.yml -f build_type=Release -f abi=universal
-   gh run watch
+   bash tools/foxygen.sh build
+   # For ARM64 only, use the following command instead.
+   bash tools/foxygen.sh build arm64-v8a
    ```
 
 4. Download the APK (or, after a failed build, the log):
@@ -164,7 +166,7 @@ You can build entirely on GitHub, even from a phone, with the workflow in `.gith
    gh run download <run-id> -n fOxygen-build-log
    ```
 
-If the signing secrets are missing or invalid, the workflow generates a temporary random key and prints a warning. Android requires every APK to be signed, but an APK signed with a random key cannot update an existing install, so use a separate test device or emulator for those builds.
+Every build requires valid signing secrets. The workflow compares the selected certificate to the pin when configured and verifies the final APK with `apksigner` before upload. The run summary shows the certificate SHA-256. Compare it with `apksigner verify --print-certs old.apk` for a previous build. The APK file checksum changes between builds.
 
 ### Publish a release
 
@@ -172,7 +174,7 @@ If the signing secrets are missing or invalid, the workflow generates a temporar
 gh workflow run build.yml -f build_type=Release -f abi=universal -f publish=true -f tag=v1.5
 ```
 
-Publishing requires valid signing secrets (the workflow refuses to publish an APK signed with a random key). It attaches the APK and its SHA-256 checksum to a GitHub release.
+Publishing requires valid signing secrets and attaches the APK and its SHA-256 checksum to a GitHub release.
 
 ### Install
 

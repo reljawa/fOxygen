@@ -135,15 +135,16 @@ private enum class ShortcutIconSource { DEFAULT, BANNER, CUSTOM }
 @Composable
 private fun PluginConfig(
     showDialog: Boolean,
-    plugin: PluginInfo,
-    source: PluginBannerSource?,
+    row: PluginViewModel.Row,
     onDismissRequest: () -> Unit
 ) {
     if (!showDialog) return
 
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val prop = remember(plugin) { plugin.prop }
+    val prop = row.prop
+    val plugin = row.plugin
+    val source = row.banner
     var name by remember(prop.id) { mutableStateOf(prop.name) }
     var iconBitmap by remember(prop.id) { mutableStateOf<Bitmap?>(null) }
     var iconSource by remember(prop.id) { mutableStateOf(ShortcutIconSource.DEFAULT) }
@@ -322,11 +323,40 @@ private fun PluginConfig(
 }
 
 @Composable
-fun PluginItem(
+private fun PluginCardBanner(banner: PluginBannerSource) {
+    // The old request remains visible until replacement bytes arrive.
+    // The painter then holds the last successful still until decode succeeds.
+    val slot = banner.slot
+    var data by remember(slot) { mutableStateOf(banner.cached()) }
+    val needsFirstFrame = remember(slot) { !hasBannerFrame(slot) }
+    val wantLive = !LocalTabPreview.current && LocalBannerAnimationAllowed.current &&
+        (StartupMotion.settled || needsFirstFrame)
+    val revision = banner.revision
+    // A large image may not fit in the shared cache. A still-composed
+    // card already owns its bytes, so a scroll stop need not read them again.
+    var loaded by remember(slot) { mutableStateOf(if (data != null) revision else null) }
+    LaunchedEffect(revision, wantLive) {
+        if (wantLive && loaded !== revision) banner.load(revision, data)?.let { next ->
+            if (next.digest != data?.digest) data = next
+            loaded = revision
+        }
+    }
+    CachedBannerImage(
+        cacheKey = slot,
+        model = data?.bytes,
+        contentId = data?.digest,
+        animate = wantLive,
+        modifier = Modifier.fillMaxWidth().fillMaxHeight(),
+        alpha = 0.18f
+    )
+}
+
+@Composable
+internal fun PluginItem(
     navigator: DestinationsNavigator?,
     settings: SettingsViewModel,
     viewModel: PluginViewModel,
-    plugin: PluginInfo,
+    row: PluginViewModel.Row,
     updateUrl: String,
     onUninstall: (PluginInfo) -> Unit,
     onRestore: (PluginInfo) -> Unit,
@@ -336,15 +366,15 @@ fun PluginItem(
     expanded: Boolean,
     onExpandToggle: () -> Unit,
 ) {
-    val prop = remember(plugin) { plugin.prop }
+    val prop = row.prop
+    val plugin = row.plugin
+    val source = row.banner
     var showExtraSetDialog by remember { mutableStateOf(false) }
 
-    val source by remember(viewModel, plugin) { derivedStateOf { viewModel.banners[plugin] } }
     val pending by remember(viewModel, plugin) { derivedStateOf { viewModel.requested(plugin.dirId) } }
     PluginConfig(
         showExtraSetDialog,
-        plugin,
-        source
+        row
     ) {
         showExtraSetDialog = false
     }
@@ -383,8 +413,9 @@ fun PluginItem(
                 .fillMaxWidth()
         ) {
             val context = LocalContext.current
-            val prefs = context.getSharedPreferences("settings", Context.MODE_PRIVATE)
-            val useBanner = prefs.getBoolean("use_banner", true)
+            val useBanner = remember(context) {
+                context.getSharedPreferences("settings", Context.MODE_PRIVATE).getBoolean("use_banner", true)
+            }
 
             val banner = source
             if (useBanner && banner != null) {
@@ -397,25 +428,7 @@ fun PluginItem(
                         .matchParentSize(),
                     contentAlignment = Alignment.Center
                 ) {
-                    // The old request remains visible until replacement bytes arrive.
-                    // The painter then holds the last successful still until decode succeeds.
-                    val slot = banner.slot
-                    var data by remember(slot) { mutableStateOf(banner.cached()) }
-                    val needsFirstFrame = remember(slot) { !hasBannerFrame(slot) }
-                    val wantLive = !LocalTabPreview.current && LocalBannerAnimationAllowed.current &&
-                        (StartupMotion.settled || needsFirstFrame)
-                    LaunchedEffect(banner, wantLive) {
-                        if (wantLive) banner.load()?.let { next ->
-                            if (next.digest != data?.digest) data = next
-                        }
-                    }
-                    CachedBannerImage(
-                        cacheKey = slot,
-                        model = data?.bytes,
-                        contentId = data?.digest,
-                        modifier = Modifier.fillMaxWidth().fillMaxHeight(),
-                        alpha = 0.18f
-                    )
+                    PluginCardBanner(banner)
                     Box(
                         modifier = Modifier
                             .fillMaxWidth()

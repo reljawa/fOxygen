@@ -1,5 +1,6 @@
 package frb.axeron.manager.ui.screen.plugin
 
+import android.content.Context
 import android.app.Activity.RESULT_OK
 import android.content.Intent
 import android.os.Build
@@ -85,6 +86,10 @@ import kotlinx.coroutines.launch
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.CompositionLocalProvider
 import frb.axeron.manager.ui.component.LocalBannerAnimationAllowed
+import frb.axeron.manager.ui.component.prefetchStill
+import frb.axeron.manager.ui.component.rememberBannerAnimate
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.collectLatest
 import frb.axeron.manager.ui.navigation.LocalTabPreview
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -265,7 +270,25 @@ fun PluginScreen(navigator: DestinationsNavigator, viewModelGlobal: ViewModelGlo
             }
         }
     ) { paddingValues ->
-        val animate = LocalBannerAnimationAllowed.current && !listState.isScrollInProgress
+        val animate = !preview && rememberBannerAnimate() && !listState.isScrollInProgress
+        if (animate) LaunchedEffect(listState, pluginViewModel) {
+            if (!context.getSharedPreferences("settings", Context.MODE_PRIVATE)
+                    .getBoolean("use_banner", true)) return@LaunchedEffect
+            snapshotFlow {
+                val nextIndex = listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index?.plus(1)
+                nextIndex?.let { pluginViewModel.pluginList.getOrNull(it)?.banner }
+            }.collectLatest { source ->
+                if (source == null) return@collectLatest
+                delay(200)
+                try {
+                    source.prefetchStill(listState.layoutInfo.viewportSize.width)
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    android.util.Log.w("Plugins", "Cannot prepare next banner", e)
+                }
+            }
+        }
         CompositionLocalProvider(LocalBannerAnimationAllowed provides animate) {
             PluginList(
                 navigator = navigator,
@@ -310,7 +333,7 @@ fun ItemPreview() {
         navigator = null,
         settings = viewModel(),
         viewModel = viewModel(),
-        plugin = dummyPlugin,
+        row = remember { PluginViewModel.Row(dummyPlugin) { false } },
         updateUrl = "https://example.com/update",
         onUninstall = {},
         onRestore = {},

@@ -195,6 +195,7 @@ fun main() = runBlocking {
     Looper.getMainLooper()
     withTimeout(60000L) {
         navigation()
+        bannerRegression()
         webAssets()
         permissions()
         terminal()
