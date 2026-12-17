@@ -57,8 +57,11 @@ if [[ ! -e "$store" && ! -L "$store" ]]; then
     SP="$sp" keytool -genkeypair -storetype PKCS12 -keystore "$tmp/new.p12" \
         -alias "$alias_name" -keyalg RSA -keysize 3072 -validity 10000 \
         -storepass:env SP -dname "CN=fOxygen"
-    # A second setup in parallel cannot overwrite the first key.
-    ln "$tmp/new.p12" "$store"
+    # Termux may deny hard links. Rename inside the same private directory.
+    # Some versions of mv -n report success even if another setup won.
+    if ! mv -nT -- "$tmp/new.p12" "$store" || [[ -e "$tmp/new.p12" || ! -s "$store" ]]; then
+        die "Key baru tidak tersimpan. Periksa $store dan jalankan ulang. Secret GitHub belum diubah."
+    fi
     kp=$sp
     printf 'Cadangkan %s di lokasi terenkripsi di luar Termux.\n' "$store"
 else
