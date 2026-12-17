@@ -662,51 +662,40 @@ class AxActivity : ComponentActivity() {
         timing: TransitionTiming,
         skip: () -> Boolean
     ): NavHostAnimatedDestinationStyle {
+        // Keep the original full-width springs on every tab switch. NavHost
+        // can keep sliding the outgoing page when another tap interrupts it.
+        // Only sub-screens use the compact transition for rapid navigation.
+        val tabSpring = spring<IntOffset>(dampingRatio = 0.8f, stiffness = 300f)
+        val forward = slideInHorizontally(tabSpring) { it } to slideOutHorizontally(tabSpring) { -it }
+        val backward = slideInHorizontally(tabSpring) { -it } to slideOutHorizontally(tabSpring) { it }
+        val tabOrder = BottomBarDestination.entries.associate { it.direction.route to it.ordinal }
+
+        fun AnimatedContentTransitionScope<NavBackStackEntry>.tabSlide(): Pair<EnterTransition, ExitTransition>? {
+            val from = tabOrder[initialState.destination.route] ?: return null
+            val to = tabOrder[targetState.destination.route] ?: return null
+            return if (to > from) forward else backward
+        }
+
         fun quick() = timing.quick(SystemClock.uptimeMillis())
-        fun tabIndex(route: String?): Int =
-            BottomBarDestination.entries.indexOfFirst { it.direction.route == route }
 
         return object : NavHostAnimatedDestinationStyle() {
             override val enterTransition: AnimatedContentTransitionScope<NavBackStackEntry>.() -> EnterTransition = enter@{
                 if (skip()) return@enter EnterTransition.None
-                if (quick()) {
-                    val direction = if (tabIndex(targetState.destination.route) >= 0 &&
-                        tabIndex(targetState.destination.route) < tabIndex(initialState.destination.route)) -1 else 1
-                    return@enter slideInHorizontally(tween(110)) { direction * it / 8 } + fadeIn(tween(80))
-                }
-                val targetRoute = targetState.destination.route
-                if (targetRoute !in bottomBarRoutes) {
+                tabSlide()?.let { return@enter it.first }
+                if (quick()) return@enter slideInHorizontally(tween(110)) { it / 8 } + fadeIn(tween(80))
+                if (targetState.destination.route !in bottomBarRoutes) {
                     slideInHorizontally(tween(210), initialOffsetX = { it })
                 } else {
-                    val from = tabIndex(initialState.destination.route)
-                    val to = tabIndex(targetRoute)
-                    if (from != -1 && to != -1) {
-                        val spec = tween<IntOffset>(durationMillis = 195)
-                        if (to > from) slideInHorizontally(spec) { width -> width }
-                        else slideInHorizontally(spec) { width -> -width }
-                    } else {
-                        fadeIn(animationSpec = tween(195))
-                    }
+                    fadeIn(animationSpec = tween(195))
                 }
             }
 
             override val exitTransition: AnimatedContentTransitionScope<NavBackStackEntry>.() -> ExitTransition = exit@{
                 if (skip()) return@exit ExitTransition.None
+                tabSlide()?.let { return@exit it.second }
                 if (quick()) return@exit fadeOut(tween(80))
-                val initialRoute = initialState.destination.route
-                val targetRoute = targetState.destination.route
-                if (initialRoute in bottomBarRoutes && targetRoute !in bottomBarRoutes) {
+                if (initialState.destination.route in bottomBarRoutes && targetState.destination.route !in bottomBarRoutes) {
                     slideOutHorizontally(tween(210)) { -it / 4 } + fadeOut(tween(160))
-                } else if (initialRoute in bottomBarRoutes && targetRoute in bottomBarRoutes) {
-                    val from = tabIndex(initialRoute)
-                    val to = tabIndex(targetRoute)
-                    if (from != -1 && to != -1) {
-                        val spec = tween<IntOffset>(durationMillis = 195)
-                        if (to > from) slideOutHorizontally(spec) { width -> -width }
-                        else slideOutHorizontally(spec) { width -> width }
-                    } else {
-                        fadeOut(animationSpec = tween(195))
-                    }
                 } else {
                     fadeOut(animationSpec = tween(195))
                 }
@@ -714,6 +703,7 @@ class AxActivity : ComponentActivity() {
 
             override val popEnterTransition: AnimatedContentTransitionScope<NavBackStackEntry>.() -> EnterTransition = popEnter@{
                 if (skip()) return@popEnter EnterTransition.None
+                tabSlide()?.let { return@popEnter it.first }
                 if (quick()) return@popEnter slideInHorizontally(tween(110)) { -it / 8 } + fadeIn(tween(80))
                 if (targetState.destination.route in bottomBarRoutes) {
                     slideInHorizontally(tween(185)) { -it / 4 } + fadeIn(tween(160))
@@ -724,6 +714,7 @@ class AxActivity : ComponentActivity() {
 
             override val popExitTransition: AnimatedContentTransitionScope<NavBackStackEntry>.() -> ExitTransition = popExit@{
                 if (skip()) return@popExit ExitTransition.None
+                tabSlide()?.let { return@popExit it.second }
                 if (quick()) return@popExit fadeOut(tween(80))
                 if (initialState.destination.route !in bottomBarRoutes) {
                     scaleOut(tween(185), targetScale = 0.94f) + fadeOut(tween(155))
